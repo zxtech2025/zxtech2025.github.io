@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>让 AI 改你正在跑的原生应用：AffrescoUI 的权限模型与它自己承认没达标的预算 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>让 AI 改你正在跑的原生应用：AffrescoUI 的权限模型与它自己承认没达标的预算</h1>
+<time>2026-11-29</time>
+<ul>
+<li>AI Agent</li>
+<li>原生UI</li>
+<li>权限模型</li>
+<li>性能预算</li>
+<li>Clojure</li>
+</ul>
+<hr />
+<p>「热更新 UI」这件事被讲烂了，通常的说法是 Faster to iterate、无需重新编译。但如果你真的要让一个 AI Agent 去改用户正在用的桌面应用，问题立刻换了形状：不是改得多快，而是<strong>你凭什么相信这次改动</strong>。</p>
+<p>AffrescoUI 是我最近看到的一个项目，作者 Riccardo Sottini，2017 年 16 岁时写了个 OpenGL 布局 demo，中间停摆两次，2026 年用 Claude Code 重新捡起来，长成了一个 C++23 + OpenGL 4.1 的原生 UI 引擎。它的主张很直接：应用写成一份文档（Lisp 方言或 JSON），AI 通过 MCP 改这份文档，改动以「提交」形式落在一条只增不改的 <code>main</code> 上，用户批准后才生效。</p>
+<p>真正值得读的不是它的演示视频，是两样东西：<code>VERSION_CONTROL.md</code> 里那套权限与提交模型，和 <code>BENCHMARKS.md</code> 里一张明写着自己哪些指标没达标的表。后者在开源项目里不常见，我先说权限。</p>
+<h2>一个函数能做什么，取决于谁写了它</h2>
+<p>多数「AI 改代码」的方案在这一步就退化了：Agent 生成的代码和你手写的代码跑在同一个上下文里，权限没有区分。你在 IDE 里点「接受」，就等于把 Agent 的代码提升到你的权限。</p>
+<p>AffrescoUI 的解法是给每个定义挂作者，运行期按调用链计算权限。它的文档里这句话是核心：</p>
+<blockquote>
+<p>每一步在运行时被检查，不管它是怎么到这儿的：直接调用、经过 <code>apply</code>、作为变量里的值、宏的输出、<code>(run name)</code>、它运行的 JSON action、或一个定时器。</p>
+</blockquote>
+<p>规则分四档，读一下这张表就知道作者想了很久：</p>
+<table>
+<thead>
+<tr>
+<th>步骤类型</th>
+<th>什么时候能跑</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>读（路径、表达式里的函数）</td>
+<td>总是</td>
+</tr>
+<tr>
+<td>普通（<code>set</code>、<code>push</code>、<code>navigate</code>、<code>run</code>、记录操作）</td>
+<td>从屏幕读出来的值里触发的，永远不行；其余总是</td>
+</tr>
+<tr>
+<td>按用途判定（<code>invoke</code> / <code>request</code> / <code>subscribe</code> 里手写出方法名）</td>
+<td>等同普通步骤</td>
+</tr>
+<tr>
+<td>控制步骤（<code>call</code>、<code>send</code>、<code>connect</code>、<code>patch</code>、<code>saveFile</code>，以及上一条里名字是计算出来的）</td>
+<td>调用链上每一个作者都得是「人」或应用自己的文件</td>
+</tr>
+<tr>
+<td>审核步骤（<code>accept</code>、<code>reject</code>、<code>restore</code>、<code>revert</code>、<code>undo</code>）</td>
+<td>同上，且必须来自人的输入，不能来自定时器或 <code>watch</code></td>
+</tr>
+</tbody>
+</table>
+<p>关键在于「调用链上每一个作者」这句。文档把「谁写了这段代码」扩展到三层：自最外层调用开始执行过的所有作者（包括已经返回的）、写这段代码的宏的作者、安排这次执行的人。取其中<strong>权限最小</strong>的那个。</p>
+<p>这条规则带来一个很实用的性质：Agent 写的辅助函数，被人写的命令调用时，<strong>不会</strong>获得人的权限。反过来，从这个调用点往后，人写的这条命令也不能再执行控制步骤了，会被拒绝，错误信息里点名是哪个作者、哪个步骤。</p>
+<p>作者还解释了为什么不用栈检查：如果只看当前栈，Agent 的函数返回一个函数或一个名字，之后执行时栈上就没有 Agent 了，权限白送。</p>
+<h2>它自己爆出来的一个洞</h2>
+<p><code>SECURITY.md</code> 里有一节标题是 <code>The Lisp language</code>，里面有段话值得逐字读，因为它是作者在讲自己的失误：</p>
+<blockquote>
+<p>一个函数或命令的体在 <code>/program</code> 下，不在它构建出来的东西里，所以一个 JSON 应用迁移成程序之后，保留了一条 <code>ask</code> 规则，而这条规则再也匹配不到 Agent 新加的函数，审核者的 <code>acceptEdits</code> 模式就把它未审核地应用了（由第 6 阶段的评审发现）。</p>
+</blockquote>
+<p>翻译成普通的话：JSON 版本的 app 靠 <code>/actions</code> 上的 <code>ask</code> 规则拦住对行为的修改。改成 Lisp 程序之后，视图和命令的逻辑从「构建出来的树」搬到了「代码本身」，旧规则还在，但规则判的是树，代码不在树里。于是 Agent 加一个函数，规则判定「这一处没变」，直接放行。</p>
+<p>修复是加了一条静态可达性检查：一个函数算作「它能触达的东西」，<code>run</code> 一个写死的名字触达那个名字执行的内容，计算出来的名字触达一切。同时运行期那道检查独立成立，测试里把静态扫描关掉再跑一遍攻击用例。</p>
+<p>这个 bug 的形态很典型：<strong>当你把声明式配置换成图灵完备的语言，权限模型必须跟着换维度</strong>。作者没把它藏进 changelog，而是写进了安全文档正文，并且注明是哪一轮评审抓到的。这比性能数字更让人放心。</p>
+<h2>预算不是目标，达标率才是</h2>
+<p><code>BENCHMARKS.md</code> 里有一张 21 行的预算表，每行是：目标、实测、是否达标、最差场景、CI 阈值。挑几条：</p>
+<table>
+<thead>
+<tr>
+<th>预算</th>
+<th>目标</th>
+<th>实测</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>一整帧</td>
+<td>≤ 1 ms</td>
+<td>0.401 ms</td>
+<td>达标</td>
+</tr>
+<tr>
+<td>一次状态变更（5 万面板含在内）</td>
+<td>≤ 1 ms</td>
+<td>19.4 ms</td>
+<td><strong>没达标</strong></td>
+</tr>
+<tr>
+<td>一个 revision 应用并 reconcile</td>
+<td>≤ 2 ms</td>
+<td>27.3 ms</td>
+<td><strong>没达标</strong></td>
+</tr>
+<tr>
+<td>撤销一个早先的提交（1 万提交深）</td>
+<td>≤ 2 ms</td>
+<td>22.1 ms</td>
+<td><strong>没达标</strong></td>
+</tr>
+<tr>
+<td>10 万行文件里打字（p99）</td>
+<td>≤ 8 ms</td>
+<td>2.45 ms</td>
+<td>达标</td>
+</tr>
+<tr>
+<td>滚动 100 万行文件（120 Hz 一帧 8.33 ms）</td>
+<td>≤ 8.33 ms</td>
+<td>0.418 ms</td>
+<td>达标</td>
+</tr>
+<tr>
+<td>打开 50 MB 文件</td>
+<td>≤ 1 s</td>
+<td>175 ms</td>
+<td>达标</td>
+</tr>
+<tr>
+<td>10 万文件的快速打开，每次击键</td>
+<td>≤ 30 ms</td>
+<td>1.99 ms</td>
+<td>达标</td>
+</tr>
+<tr>
+<td>展开 10 万节点的树</td>
+<td>≤ 4 ms</td>
+<td>0.13 ms</td>
+<td>达标</td>
+</tr>
+</tbody>
+</table>
+<p>渲染层是真的快：0.418 ms 滚一百万行，0.13 ms 展开十万节点。慢的地方全在一条路上——<strong>一次 revision 27.3 ms，其中真正更新屏幕的部分只占 14%–20%，67% 花在提交的准备上</strong>。文档说了具体分布：文档检查器走一遍整个文档占 28%–41%，提交时的存储与哈希占 12%，<code>landRevision</code> 占 26%–30%。</p>
+<p>这就把一个抽象的「版本控制很重」变成了可讨论的东西：你要给每一次 UI 改动做一次完整文档校验加 SHA-256 提交，2 ms 的预算是许愿。作者没修这个数字，而是承认了它。</p>
+<p>还有一条更细的、能看出测量诚实的记录。状态变更最差是 <code>update/record/400</code>，写一张卡片的记录花 19.4 ms，超了 18.4 ms。拆开看：记录写入重新跑了一遍集合上的查询（19%），依赖这些查询的 computed 求值（22%），建在它们之上的 scope 变量（23%），以及查询结果上的 <code>repeat</code> 整表重建（27%）。</p>
+<p>最后那 27% 是根因：<strong>一次查询的新结果是一个新列表，不是按键打补丁的编辑</strong>。做过前端的人对这个代价很熟悉，任何把 ORM 查询结果直接喂给列表渲染的框架都在这里交学费。<code>update/record/14</code> 和 <code>/100</code> 分别是 1.5 ms 和 5.4 ms，说明它随面板数量增长，不是常数。</p>
+<p>作者还留了一张比例表，用来防止「小场景快、大场景崩」被平均值掩盖。比如 <code>update/record/400</code> 与 <code>update/record/14</code> 的比值是 12.8–13.7，而期望是 2。原因写在旁边：记录写入的查询和它们列表的整表 reconcile。<code>revision/state-only/400</code> 与 <code>update/400</code> 的比值是 9700–9800，因为前者含一次完整提交，后者只是更新。</p>
+<h2>给 Agent 省 token 的做法：剪枝而不是提示词</h2>
+<p>Agent 改 UI 最大的隐性成本不是延迟，是 token。一个智能家居模板的 outline 实测 9164 token，目标 600；Forge 的 outline 6114，目标 4000。两条都没达标，作者照写。</p>
+<p>真正有效的不是压缩 outline，是让 Agent 少读。做法是「指点」：用户点选一个节点，Agent 先读这个节点的 pick（节点本身、类型、所处的 repeat）和它在源码里的位置，而不是读整个 outline 加格式指南。</p>
+<p>52 次指点实测，pick 后的 token 数除以不指点时的首读 token 数，中位数 0.054。最小的是 Arcadia JSON 的 <code>#chat-input</code>：226 对 14727，比值 0.015。最大的是 Sinopia JSON 的 <code>#thumbnails</code>：比值 0.312，因为那个节点本身就大。</p>
+<p>这也是那批没达标预算里最诚实的一条：Sinopia 的 <code>#thumbnails</code> 在指点之后的首读是 2603 token，目标是 1500，且 CI 不强制这条。</p>
+<h2>数据层是另一套规矩</h2>
+<p>视图和逻辑的改动可以靠 diff 判断，记录（records）不行：一条「把 <code>artist</code> 字段改名」的改动，屏幕上可能一个节点都没变，但 312 条数据要跟着迁移。</p>
+<p>它的处理方式是把改动按层分类，每份 proposal 都带一份 impact：</p>
+<div class="highlight"><pre><span></span><code><span class="nt">&quot;impact&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">&quot;view&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;logic&quot;</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">&quot;model&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span><span class="w"> </span><span class="nt">&quot;collection&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;songs&quot;</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;field&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;artist&quot;</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">&quot;change&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;songs: moves the field &#39;artist&#39; (a migration)&quot;</span><span class="p">,</span><span class="w"> </span><span class="nt">&quot;class&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;transforming&quot;</span><span class="w"> </span><span class="p">}],</span>
+<span class="w">  </span><span class="nt">&quot;data&quot;</span><span class="p">:</span><span class="w"> </span><span class="s2">&quot;migrates 312 records&quot;</span><span class="w"> </span><span class="p">}</span>
+</code></pre></div>
+
+<p><code>model</code> 这一层分三档：compatible（新加可选字段、加集合、扩枚举）、transforming（记录必须变：改名、改类型、加必填）、destructive（删字段或集合、缩窄类型、drop）。<code>data</code> 那栏不是估算，是在数据副本上 dry run 出来的结果。</p>
+<p>硬规则有两条。transform 类改动，除非同一次 revision 抬高了 model 的 <code>version</code> 并附带从旧版本到新版本的 migration，否则拒绝；所有 model 改动都要过 dry run，只要有一条记录装不进去就整体拒绝，错误信息会点名到字段，比如 <code>id 17: songs[17].duration: expected an integer</code>。已经在历史里应用过的 migration 不可改不可删。</p>
+<p>破坏性改动和任何新增或修改的写步骤（<code>insert</code>、<code>update</code>、<code>delete</code>、<code>importCsv</code>），无论是谁提的都必须走审核，人的接受就是它需要的确认。版本落地时，store 先把被迁移的记录归档，在一个事务里迁移完再逐条校验，失败就整体回滚。</p>
+<p>这条设计里我唯一想挑刺的地方是 revert：文档明说 revert 和 restore 从不碰记录，唯一的例外是撤销一次 migration，靠正向步骤的逆操作（改名改回去、<code>inverse</code> 表达式、drop 的字段从归档里捞）。没有逆操作时，退回到提交前的归档状态。这在实际运维里会碰到一种恶心的情形：迁移期间的写入了旧模型装不下的数据，它被归档成「可恢复」，但用户看到的是数据消失。文档承认了这个处理，只是没展开说这对使用者有什么实际后果。</p>
+<h2>谁能连上来：socket 与令牌</h2>
+<p>权限模型管的是「改什么」，还有一个前置问题：谁能发起改动。</p>
+<p>本地 socket 上，host 按角色开两个 socket，<code>studio.sock</code> 和 <code>agent.sock</code>。连到 <code>agent.sock</code> 的程序作者就是 <code>agent</code>，它自称什么都无所谓。对端身份由操作系统裁决：Linux 用 <code>SO_PEERCRED</code>，macOS 和 BSD 用 <code>getpeereid</code>，Windows 从 <code>SIO_AF_UNIX_GETPEERPID</code> 拿 pid 再比对 token 的用户。另一个用户，或者系统问不出身份的，直接拒绝并记日志。</p>
+<p>这里有个容易被忽略的细节：socket 文件只在创建之后立刻改成仅属主可读写，在那之前它是进程默认权限；socket 所在目录必须真实存在且属主正确，不能是符号链接，而且只检查路径最后一段。</p>
+<p>跨机器走 WebSocket 时另一个规矩：每个 peer 必须带 token，放在 upgrade 请求的 <code>Authorization: Bearer</code> 头里，或者在 5 秒内发一条 <code>{"type":"auth","token":"..."}</code>。token 校验过就丢掉，不落日志不转发。校验不过的，upgrade 阶段回 401，连接阶段用 close code 1008，日志只记地址。没有不带认证的监听 socket。</p>
+<p>浏览器多一道限制：带 <code>Origin</code> 头的请求（浏览器都带）必须命中 <code>allowedOrigins</code> 白名单，默认是空的，也就是任何网页都连不上。服务端默认只监听回环，除非显式打开 <code>allowRemote</code>；它自己不带 TLS 代码，要求你前面挂一层 TLS 代理，免得 token 明文过网。</p>
+<p>这几条加起来是一套完整的准入：进程级身份、令牌、来源白名单、默认回环。作者在文档开头也老老实实写了这套东西的边界：它不是进程间的沙箱，peer 是以同一个用户身份跑的，本来就能读写这个用户能读写的一切。版本控制拦的是「没人批准过的改动被应用」，不是「以你身份运行的恶意程序用别的方式攻击你」。这句话把威胁模型的范围划得很清楚，比含糊的「安全」二字有用。</p>
+<h2>change set：能装的功能也走审核</h2>
+<p>最后一个我觉得有想法的设计是功能复用。一份通过审核的改动序列可以导出成 change set，交给同一个 app 的其他人当插件用；整个 app 的一个版本也能打包成一份文件，每一份安装都要审核。</p>
+<p>跨 app 安装时，节点声明自己需要的贡献点和契约，安装前校验。文档举的例子是一个功能在两个 app 之间搬：演示文稿编辑器 Sinopia 的幻灯片排序器，被天文馆 Orrery 装走当星体条。这种做法把「复制粘贴一段 UI 代码」变成了一次有校验、有出处的安装。</p>
+<p>安全性上有两条补充。一份 change set 如果带 Lisp 代码，那段代码以它作者的身份运行，不是你；安装过的功能记着来源（<code>release</code>、<code>source</code>、<code>digest</code>、<code>publisher</code> 或 <code>installed</code>），这些键即使被抹掉也不会变回 app 自己的代码，重启也不会。运行期还有第二道：<code>features/&lt;name&gt;/</code> 里的定义只能写 <code>state.&lt;name&gt;</code>、跑 <code>&lt;name&gt;.&lt;command&gt;</code> 或 <code>app.&lt;need&gt;</code>，碰不到记录操作、<code>invoke</code>、<code>request</code>、控制步骤和审核步骤。</p>
+<h2>我自己的读法</h2>
+<p>如果你想在自己项目里抄点什么，这套设计里有三样是可移植的，不依赖它这个 C++ 引擎：</p>
+<ol>
+<li><strong>权限按「谁写的代码」算，不按「谁触发的」算</strong>。调用链上取最小权限，且只减不增。这一条能挡掉绝大部分 Agent 间接提权的路径，实现成本比想象的低——你只需要在每次执行入口挂一个作者标记，向上传递时取交集。</li>
+<li><strong>提交与批准绑到具体版本</strong>。它的每次 accept 都带 proposal 的 head commit，作者在批准之后又推了新提交，批准直接作废。没有这一步，「我批准的是我看过的那个版本」就是句空话。</li>
+<li><strong>预算表要写没达标的那几行</strong>。一个只有达标项的性能表没有信息量，因为你不知道它的天花板在哪。这张 21 行表里 8 行标着 missed，每行附一条 <code>macOS</code> 采样剖析的归因，这比「性能优异」四个字有用得多。</li>
+</ol>
+<p>至于要不要真的用它，我持保留。0.4 ms 一帧的渲染很漂亮，但一次改动 27 ms、状态变更最差 19 ms，说明「毫秒级原地更新」这个说法在复杂面板下还不成立。它的强项在权限模型那份近乎偏执的完整度：不给 Agent 提供 accept 工具、revision 不能创建审核控件、rebase 不继承超出审核范围的批准、deny 在合入时再查一次当前 <code>main</code>。这些东西写下来容易，每一条都配了攻击用例的少见。</p>
+<p>参考：
+- 项目仓库 https://github.com/RiccardoSottini/AffrescoUI
+- 权限与提交模型 <code>VERSION_CONTROL.md</code>、<code>SECURITY.md</code>
+- 预算与实测 <code>BENCHMARKS.md</code></p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
