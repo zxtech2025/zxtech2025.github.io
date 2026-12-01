@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>插个U盘就拿到root：usb2shell与SCSI CDL里那个没校验的长度字段 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>插个U盘就拿到root：usb2shell与SCSI CDL里那个没校验的长度字段</h1>
+<time>2026-12-01</time>
+<ul>
+<li>内核安全</li>
+<li>CVE分析</li>
+<li>SCSI</li>
+<li>USB</li>
+<li>漏洞挖掘</li>
+</ul>
+<hr />
+<p>一个恶意U盘能让Linux内核以root执行它指定的命令。不用登录，不用挂载，不用点任何东西，插上就行。</p>
+<p>这不是段子。CVE-2026-98232，编号usb2shell，2026年11月30日公开，出问题的位置在SCSI核心的<code>scsi_cdl_enable()</code>。漏洞类型是老掉牙的栈越界，但利用链完整：读64字节内核栈破了KASLR，再靠一个字节的越界写扭转成受控写，最后在内核自动枚举设备的过程中执行命令。</p>
+<p>我读完了上游修复提交和漏洞方公布的技术材料，把那个整数回绕真正算了一遍。下面的数字都是自己推的，可以对着源码复核。</p>
+<h2>出问题的三十行</h2>
+<p><code>scsi_cdl_enable()</code>负责给ATA设备开关CDL（Command Duration Limits，命令时长限制）。这个特性6.5才加进内核，代码量很小，小到没人觉得它会出事。</p>
+<p>问题是这么几步：内核扫描新SCSI设备时，如果设备自称是ATA并且支持CDL，就会调这个函数。函数发一条MODE SENSE命令问设备要一个模式页。设备的回复里带着三个长度字段，内核拿这三个字段去定位缓冲区里的目标页。</p>
+<p>代码长这样（v6.12，<code>drivers/scsi/scsi.c</code>）：</p>
+<div class="highlight"><pre><span></span><code><span class="kt">char</span><span class="w"> </span><span class="n">buf</span><span class="p">[</span><span class="mi">64</span><span class="p">];</span>
+<span class="p">...</span>
+<span class="n">len</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">min_t</span><span class="p">(</span><span class="kt">size_t</span><span class="p">,</span><span class="w"> </span><span class="k">sizeof</span><span class="p">(</span><span class="n">buf</span><span class="p">),</span>
+<span class="w">            </span><span class="n">data</span><span class="p">.</span><span class="n">length</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="n">data</span><span class="p">.</span><span class="n">header_length</span><span class="w"> </span><span class="o">-</span>
+<span class="w">            </span><span class="n">data</span><span class="p">.</span><span class="n">block_descriptor_length</span><span class="p">);</span><span class="w">   </span><span class="cm">/* 可能回绕成 64 */</span>
+<span class="n">buf_data</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">buf</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">data</span><span class="p">.</span><span class="n">header_length</span><span class="w"> </span><span class="o">+</span>
+<span class="w">           </span><span class="n">data</span><span class="p">.</span><span class="n">block_descriptor_length</span><span class="p">;</span><span class="w">     </span><span class="cm">/* 可能指到 buf 外面 */</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">enable</span><span class="p">)</span>
+<span class="w">    </span><span class="n">buf_data</span><span class="p">[</span><span class="mi">4</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mh">0x02</span><span class="p">;</span>
+<span class="k">else</span>
+<span class="w">    </span><span class="n">buf_data</span><span class="p">[</span><span class="mi">4</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span><span class="w">                         </span><span class="cm">/* 自动扫描时走这条 */</span>
+
+<span class="n">ret</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">scsi_mode_select</span><span class="p">(</span><span class="n">sdev</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="n">buf_data</span><span class="p">,</span><span class="w"> </span><span class="n">len</span><span class="p">,</span><span class="w"> </span><span class="mi">5</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">HZ</span><span class="p">,</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">data</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">sshdr</span><span class="p">);</span>
+</code></pre></div>
+
+<p>三个长度字段全都来自设备的回复，也就是攻击者完全可控。而它们被当成"可信"直接参与指针运算。</p>
+<p>关键在<code>min_t(size_t, ...)</code>这个写法。<code>sizeof(buf)</code>是<code>size_t</code>无符号，<code>data.length</code>等是<code>int</code>有符号。减法先在有符号里做，做完再转成无符号。所以只要设备把总长度报得比"头长度+块描述符长度"还小，减法结果就是负数，一转<code>size_t</code>就变成接近2的64次方的大数，<code>min</code>自然取64。</p>
+<p>结果：<code>len</code>被强行拉满到64。而<code>buf_data</code>是另一条路径单独算的，没有经过<code>min</code>，<code>header_length + block_descriptor_length</code>多大它就偏移多远。</p>
+<h2>回绕到底能偏多远</h2>
+<p>我把修复前后的算法都写到脚本里，拿几组"设备可选回复"跑对比。四组数据，全是构造出来的：</p>
+<table>
+<thead>
+<tr>
+<th>设备回复</th>
+<th>修复前 len / 偏移</th>
+<th>buf_data[4] 落在</th>
+<th>修复后</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>正常设备(total=0x40, hdr=0x08, bd=0x08)</td>
+<td>len=48 / 偏移16</td>
+<td>buf+20（合法）</td>
+<td>len=48，放行</td>
+</tr>
+<tr>
+<td>total &lt; hdr+bd (0x04, 0x08, 0x08)</td>
+<td>len=64 / 偏移16</td>
+<td>buf+20</td>
+<td>EINVAL</td>
+</tr>
+<tr>
+<td>bd 报得很大 (0x40, 0x08, 0x40)</td>
+<td>len=64 / 偏移72</td>
+<td><strong>buf+76</strong></td>
+<td>EINVAL</td>
+</tr>
+<tr>
+<td>全零头 (0x40, 0x00, 0x00)</td>
+<td>len=64 / 偏移0</td>
+<td>buf+4</td>
+<td>len=64，放行</td>
+</tr>
+</tbody>
+</table>
+<p>第三行是漏洞的核心。缓冲区只有64字节，<code>buf_data</code>却落在<code>buf+72</code>，越界8字节。紧接着<code>buf_data[4]</code>写在<code>buf+76</code>，越界12字节。这就是那句"clear the low two bits of a target-selected out-of-bounds stack byte"的确切位置：设备通过<code>bd_len</code>选择偏移，内核替它把那个位置的最低位两个bit清零。</p>
+<p>而<code>len</code>同时被拉满到64，<code>scsi_mode_select()</code>会从<code>buf_data</code>往后拷64字节回去。<code>buf+72</code>再加64就是<code>buf+136</code>，比缓冲区尾部多出72字节。这72字节的栈内容，全部随MODE SELECT上送给设备。用漏洞方的话说，设备能拿回最多64字节内核栈。</p>
+<p>一步越界写只有两个bit，看着毫无杀伤力。但泄漏先到：栈内容里有返回地址，KASLR的偏移就藏在那里面。拿到偏移之后再回头用那一个字节做文章，配合人工构造的假内核结构，就能把"清零两个bit"变成可控写。</p>
+<h2>为什么插上就中，连挂载都不用</h2>
+<p>这条链最扎心的地方在于触发时机。它不在你<code>mount</code>的时候，而在内核<strong>自动扫描</strong>新设备的时候。</p>
+<p>USB存储设备一插入，<code>usb-storage</code>和<code>uas</code>驱动就会加载，SCSI核心开始枚举，发现设备自称ATA且支持CDL，<code>scsi_cdl_enable()</code>立刻被调用，此时<code>enable</code>是<code>false</code>，正走那条写<code>buf_data[4] = 0</code>的路径。全程userspace没参与，block设备对象对用户空间都还没出现。</p>
+<p>所以"我不挂载就没事"这个直觉在这里完全失效。攻击面是"物理上能碰到USB口"，不是"操作系统里的任何操作"。</p>
+<p>漏洞方点了几类现实目标：车机与远程信息处理单元、充电桩、POS机、自助终端、机上娱乐系统、工业HMI、智能家居中枢。共同点是Linux 6.5以上、开了USB大容量存储、且USB口暴露在外人伸手可及的地方。这类设备恰好也是补丁跟进最慢的一批。</p>
+<p>影响范围精确到版本：</p>
+<ul>
+<li>Linux 6.5 及以上受影响（CDL是6.5引入的）</li>
+<li>修复版本：6.6.158、6.12.112、6.18.54、7.2.8、主线7.3</li>
+</ul>
+<p>有一个细节值得单拎出来：Android不算完整漏洞，只泄漏不写入。漏洞方查了Android GKI和三星Galaxy A16随附的内核，编译器的边界检查把那次写留在了缓冲区里。也就是说同一个CVE，在不同编译产物上安全性不同。这种情况在别的CVE里也见过，结论是"打了补丁才算数"，别指望编译器的运气。</p>
+<h2>修复做了三件事</h2>
+<p>修复提交<code>3d676e458fe0</code>（"scsi: core: Validate MODE SENSE lengths in scsi_cdl_enable()"）改得干净，19增5删。把那个<code>min_t</code>拆成了顺序校验：</p>
+<div class="highlight"><pre><span></span><code><span class="n">avail</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">min_t</span><span class="p">(</span><span class="kt">size_t</span><span class="p">,</span><span class="w"> </span><span class="n">data</span><span class="p">.</span><span class="n">length</span><span class="p">,</span><span class="w"> </span><span class="k">sizeof</span><span class="p">(</span><span class="n">buf</span><span class="p">));</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">data</span><span class="p">.</span><span class="n">header_length</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="n">avail</span><span class="p">)</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="o">-</span><span class="n">EINVAL</span><span class="p">;</span>
+
+<span class="n">offset</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">data</span><span class="p">.</span><span class="n">header_length</span><span class="p">;</span>
+<span class="n">avail</span><span class="w"> </span><span class="o">-=</span><span class="w"> </span><span class="n">data</span><span class="p">.</span><span class="n">header_length</span><span class="p">;</span>
+
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">data</span><span class="p">.</span><span class="n">block_descriptor_length</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="n">avail</span><span class="p">)</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="o">-</span><span class="n">EINVAL</span><span class="p">;</span>
+
+<span class="n">offset</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="n">data</span><span class="p">.</span><span class="n">block_descriptor_length</span><span class="p">;</span>
+<span class="n">avail</span><span class="w"> </span><span class="o">-=</span><span class="w"> </span><span class="n">data</span><span class="p">.</span><span class="n">block_descriptor_length</span><span class="p">;</span>
+
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">avail</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">5</span><span class="p">)</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="o">-</span><span class="n">EINVAL</span><span class="p">;</span>
+
+<span class="n">buf_data</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">buf</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">offset</span><span class="p">;</span>
+<span class="n">len</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">avail</span><span class="p">;</span>
+</code></pre></div>
+
+<p>三个动作：</p>
+<ol>
+<li><strong><code>avail</code>从缓冲区大小封顶，不再从设备的total算</strong>。<code>min(data.length, 64)</code>，先把自己框死。</li>
+<li><strong>逐个校验并扣减，而不是一次性减</strong>。头长度用掉就从<code>avail</code>里扣，块描述符长度也一样，每扣一次都验一次<code>&gt;</code>。任何一步超了直接<code>-EINVAL</code>，负数和回绕在源头就不成立。</li>
+<li><strong>要求至少剩5字节</strong>。因为后面要访问<code>buf_data[4]</code>，得先保证<code>[0..4]</code>五个字节全在缓冲区里。这个数字是硬约束，不是拍脑袋。</li>
+</ol>
+<p>我对这版修复跑了同一批构造输入，四组里两组被判EINVAL，另外两组（正常设备和全零头）的<code>len</code>/<code>offset</code>跟修复前完全一致。也就是说正常设备的行为没变，只有畸形回复被挡在门外。这是修复该有的样子。</p>
+<p>顺带说一句这个bug的来源。上游提交里有一行<code>Reported-by: Sashiko AI Review</code>，而漏洞方明确写了"Drivesec团队独立发现、写了修复、做了利用链"。两条线并行撞到同一个位置。这种事现在越来越常见，不稀奇。真正有意思的是它被发现的位置：不是某个热门解析器，是一个6.5才加进来、总共几十行的开关函数。</p>
+<h2>自查和缓解</h2>
+<p>漏洞方给了自查脚本，我看了源码，逻辑很直接：解析<code>uname -r</code>，按分支比对修复版本号，再检查<code>usb-storage</code>/<code>uas</code>是否可用、<code>authorized_default</code>是多少。</p>
+<p>我自己跑了一遍本机的<code>uname -r</code>，回的是<code>23.6.0</code>，这是Darwin的内核版本，跑不了Linux的这套检查，所以下面这些命令我没有产出真实输出，只把判读方式写清楚。</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># 1. 看内核版本是否在受影响区间</span>
+uname<span class="w"> </span>-r
+
+<span class="c1"># 2. 看USB大容量存储驱动在不在（在就是攻击面在）</span>
+ls<span class="w"> </span>-d<span class="w"> </span>/sys/module/usb_storage<span class="w"> </span>/sys/module/uas<span class="w"> </span><span class="m">2</span>&gt;/dev/null
+
+<span class="c1"># 3. 看USB默认授权策略（1 = 允许自动枚举，攻击面敞开）</span>
+cat<span class="w"> </span>/sys/bus/usb/devices/usb*/authorized_default<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="p">|</span><span class="w"> </span>sort<span class="w"> </span>-u
+</code></pre></div>
+
+<p>判读就三条：内核低于修复版本且<code>usb-storage</code>/<code>uas</code>在，就是暴露的；<code>authorized_default</code>是<code>1</code>说明任何设备插上都会被枚举；两者都中而USB口又挡不住人，优先级提到最高。</p>
+<p>修复之外只能做减法：</p>
+<ul>
+<li><strong>不需要大容量存储的设备，别编译也别自动加载<code>usb-storage</code>/<code>uas</code></strong>。直接去掉攻击面，这是最彻底的一条。</li>
+<li><strong>USB白名单</strong>。<code>USBGuard</code>，或者启动参数<code>authorized_default=0</code>加按需授权，让未授权设备压根进不到枚举流程。</li>
+<li>发行版和整机厂经常只backport不改版本号，自查脚本报"可疑"时，去厂商公告里对CVE-2026-98232，或者在源码树里找<code>3d676e458fe0</code>。</li>
+</ul>
+<p>要注意校验版本号不等于校验代码。我见过来回几次"版本号看着打了补丁其实没打"的情况，最稳的办法还是在源码里搜那个提交。</p>
+<h2>一个开发者的视角</h2>
+<p>这类漏洞对我最大的提醒不是"记得打补丁"，而是那句出现在提交信息里的"<code>data.length</code>是设备回给你的"。</p>
+<p>内核里到处是从设备、从网络、从另一个进程拿到的长度字段，而<code>min_t(size_t, cap, a - b - c)</code>这个写法看着像在防护，实际只防住了"结果太大"，没防住"减出负数再转无符号"。有符号和无符号混在一个表达式里，<code>min</code>就不再是边界检查，只是一次类型转换。</p>
+<p>我以后看到<code>size_t</code>封顶套在多个可减字段上，会当成红旗看一眼。正确的形态是修复里那样：先封顶自己的缓冲区，再逐个扣减逐个校验，最后确认要访问的最低字节数够不够。顺序校验比单次<code>min</code>好写也好读，代价只是几行。</p>
+<p>对普通人来说，这件事的现实约束就一条：<strong>别把机器上的USB口当成可信边界</strong>。内核把"插入设备"当作一个无需确认的动作，而攻击者需要的东西恰好就是那几秒钟的物理接触。</p>
+<h2>⚠️ 网络安全免责声明</h2>
+<p>本文内容仅供技术研究与安全学习之用。文中描述的漏洞分析、攻击链拆解和代码示例均基于公开披露的安全研究，旨在帮助开发者理解攻击原理、提升安全意识和防御能力。</p>
+<p>请勿将本文所述技术用于任何未经授权的安全测试、渗透攻击或非法用途。任何因滥用本文信息而造成的法律后果，由使用者自行承担，与本文作者无关。</p>
+<p>如发现系统安全漏洞，请通过合法渠道向相关厂商或平台报告，共同维护网络安全生态。</p>
+<p>参考：CVE-2026-98232（https://www.cve.org/CVERecord?id=CVE-2026-98232），上游修复提交 3d676e458fe0，漏洞方公告 https://usb2shell.com/</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
