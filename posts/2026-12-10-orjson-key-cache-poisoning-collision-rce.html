@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>一个每日下载八百万次的 JSON 库，解出 admin 权限只需要撞一次哈希 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>一个每日下载八百万次的 JSON 库，解出 admin 权限只需要撞一次哈希</h1>
+<time>2026-12-10</time>
+<ul>
+<li>安全</li>
+<li>Python</li>
+<li>Rust</li>
+<li>供应链</li>
+</ul>
+<hr />
+<p>orjson 在 PyPI 上每天被下载约八百万次，约三千个包直接依赖它，间接依赖一万七千个。它是很多人给 FastAPI、Django Ninja 加速的第一选择，理由很简单：<code>dumps</code> 比标准库快一个数量级。</p>
+<p>12 月 10 日，Trail of Bits 公布了一组漏洞。五个 CVE，全部在 3.13.0 这个当前最新版里仍然存在。上游没有修复，也没有发布补丁版。这不是"还没修完"，是联系了 103 天、维护者没确认也没修。</p>
+<p>我在本机装了 3.13.0 复现了其中最狠的一条：先让进程解一次 <code>{"admin":false}</code>，之后任何请求发 <code>{"group:tkim2bobgfja6gmln7n":true}</code>，解出来是 <code>{'admin': True}</code>。字符串从头到尾没被比较过。</p>
+<h2>根因：拿 64 位哈希当键的身份</h2>
+<p>问题在反序列化的 key 缓存里。这是 orjson 为提速做的优化：JSON 对象的键大多是重复的短字符串（<code>id</code>、<code>type</code>、<code>status</code>），每次都新建 Python str 对象太亏，于是维护一张全局表，键名长度不超过 64 字节就直接查表复用。</p>
+<p>看 3.10.6 引入 XXH3 之前的实现，问题一目了然：</p>
+<div class="highlight"><pre><span></span><code><span class="c1">// src/decode.rs, visit_map</span>
+<span class="kd">let</span><span class="w"> </span><span class="n">hash</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">unsafe</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">wyhash</span><span class="p">(</span><span class="n">key</span><span class="p">.</span><span class="n">as_bytes</span><span class="p">(),</span><span class="w"> </span><span class="n">HASH_SEED</span><span class="p">)</span><span class="w"> </span><span class="p">};</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">map</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">KEY_MAP</span><span class="p">.</span><span class="n">lock</span><span class="p">();</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">entry</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">map</span>
+<span class="w">        </span><span class="p">.</span><span class="n">entry</span><span class="p">(</span><span class="o">&amp;</span><span class="n">hash</span><span class="p">)</span><span class="w">                          </span><span class="c1">// ← 只用 hash 查表</span>
+<span class="w">        </span><span class="p">.</span><span class="n">or_insert_with</span><span class="p">(</span><span class="o">||</span><span class="w"> </span><span class="n">hash</span><span class="p">,</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="n">CachedKey</span><span class="p">::</span><span class="n">new</span><span class="p">(</span><span class="n">str_to_pyobject</span><span class="o">!</span><span class="p">(</span><span class="n">key</span><span class="p">)));</span>
+<span class="w">    </span><span class="n">pykey</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">entry</span><span class="p">.</span><span class="n">get</span><span class="p">();</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><code>.entry(&amp;hash)</code> 的意思是"按 hash 值找槽位，找不到就插入"。插入之后，后续任何 key，只要 hash 相同，就会直接拿到那个槽里的 <code>PyStrRef</code>，<strong>没有人回过身来比较 <code>key.as_bytes()</code> 和槽里那串字节是否真的相同</strong>。</p>
+<p>XXH3 和 WyHash 都不是密码学哈希。64 位输出把碰撞空间的上界定在 2^64，但攻击者不需要泛泛地找碰撞，他只需要让<strong>某个特定键</strong>（比如 <code>admin</code>）和<strong>自己可控的键</strong>落进同一个槽。</p>
+<h2>三个数字：定点碰撞不可能，生日碰撞只要几小时</h2>
+<p>我把这个判断做成了可测的东西。用一个行为探测：先解 <code>{A: 0}</code>，再解 <code>{B: 1}</code>，如果结果是 <code>{A: 1}</code>，说明 B 被 A 的槽位吞掉了。</p>
+<p>正控制是博文给的那对 <code>admin</code> / <code>group:tkim2bobgfja6gmln7n</code>，返回 True。反控制用 <code>alpha</code> / <code>beta</code>，返回 False。探测器可信。</p>
+<p>然后我拿它暴力搜 <code>admin</code> 的碰撞，跑了 356 万个候选键，20 秒，速率 178359 key/s，一个都没撞上。按这个速率：</p>
+<div class="highlight"><pre><span></span><code><span class="err">单目标定点碰撞</span><span class="w"> </span><span class="mi">2</span><span class="o">^</span><span class="mi">64</span><span class="w"> </span><span class="err">次</span><span class="w">       </span><span class="o">-&gt;</span><span class="w">  </span><span class="mf">3.3e6</span><span class="w"> </span><span class="err">年</span>
+<span class="err">生日碰撞找出任意一对</span><span class="w"> </span><span class="mi">2</span><span class="o">^</span><span class="mi">32</span><span class="w"> </span><span class="err">次</span><span class="w">  </span><span class="o">-&gt;</span><span class="w">  </span><span class="mf">0.3</span><span class="w"> </span><span class="err">天</span>
+</code></pre></div>
+
+<p>这条数据把公告里"弱哈希可滥用"翻译成了具体形状：<strong>想让 <code>admin</code> 被替换，你得攒够 328 万年的算力；但想让任意两个键撞在一起，一个下午就够。</strong></p>
+<p>这也解释了博文那个 JWT PoC 为什么要求攻击者能控制 key 名的一部分或全部：他不是去撞死 <code>admin</code> 的哈希，他是先让 <code>admin</code> 进缓存，再把自己的键送进去，或者反过来：在能找到的任意碰撞对里，把其中一个摆到受害者的权限字段上。攻击的着力点是"能构造碰撞对"，不是"能定向爆破某个字符串"。</p>
+<h2>跨请求污染：一次 loads 影响后面所有人</h2>
+<p>缓存是进程级全局的，这才是它从"解析错误"变成"提权"的原因。我实测了三种顺序：</p>
+<div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">orjson</span>
+
+<span class="n">orjson</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="sa">b</span><span class="s1">&#39;{&quot;admin&quot;:false}&#39;</span><span class="p">)</span>          <span class="c1"># 某次正常请求，admin 进缓存</span>
+<span class="n">orjson</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="s1">&#39;{&quot;group:tkim2bobgfja6gmln7n&quot;:true}&#39;</span><span class="o">.</span><span class="n">encode</span><span class="p">())</span>
+<span class="c1"># -&gt; {&#39;admin&#39;: True}     完全无关的键，解出来是 admin</span>
+</code></pre></div>
+
+<p>注意这里发生的事：攻击者送进去的键名叫 <code>group:tkim...</code>，出来变成了 <code>admin</code>。在同一个 worker 进程里，<strong>前面任何一次解出过 <code>admin</code> 的请求，都在为后面的攻击者铺路</strong>。攻击者不需要能让 <code>admin</code> 出现，只需要能发一个请求。</p>
+<p>同文档内的顺序也值得一看，因为它决定了能不能躲过签名校验：</p>
+<div class="highlight"><pre><span></span><code><span class="n">orjson</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="sa">b</span><span class="s1">&#39;{&quot;admin&quot;:false,&quot;group:tkim2bobgfja6gmln7n&quot;:true}&#39;</span><span class="p">)</span>  <span class="c1"># {&#39;admin&#39;: True}</span>
+<span class="n">orjson</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="sa">b</span><span class="s1">&#39;{&quot;group:tkim2bobgfja6gmln7n&quot;:true,&quot;admin&quot;:false}&#39;</span><span class="p">)</span>  <span class="c1"># {&#39;admin&#39;: False}</span>
+</code></pre></div>
+
+<p>先出现的键占住槽位，后出现的同 hash 键把值写进去。这就是为什么 JWT 能被打：JWT 的校验流程是先验签名（对原始字节做 HMAC），再解析 payload。签名验的是字节，字节没问题；解析时 <code>orjson.loads</code> 把 <code>group:...</code> 这个无害的键悄悄变成了 <code>admin</code>。<strong>签名校验和语义解析之间那道缝，就是这个洞的位置。</strong></p>
+<h2>对照组：同一份输入，stdlib 是对的</h2>
+<p>只断言"orjson 错了"不够，得看正确行为长什么样。同一份 payload：</p>
+<div class="highlight"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="s1">&#39;{&quot;admin&quot;:false,&quot;group:tkim2bobgfja6gmln7n&quot;:true}&#39;</span><span class="p">)</span>
+<span class="c1"># -&gt; {&#39;admin&#39;: False, &#39;group:tkim2bobgfja6gmln7n&#39;: True}</span>
+</code></pre></div>
+
+<p>两个键都在，一个都没被吞。标准库慢，但它做的是比较字符串，不是比较哈希。</p>
+<p>meteorjson（Trail of Bits 的临时 fork）的 CHANGELOG 里对应的修复只有一句话：<em>Preserve distinct object keys with colliding hashes during deserialization</em>。</p>
+<h2>另外四个 CVE，和它们的边界</h2>
+<p>剩下几个我不打算写成"五个致命漏洞"。按我实际能验证的程度分开讲：</p>
+<table>
+<thead>
+<tr>
+<th>CVE</th>
+<th>类型</th>
+<th>我验证到了什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-111182</td>
+<td>缓存投毒，键不比较（CWE-328/1025）</td>
+<td>完整复现，含 JWT 提权路径</td>
+</tr>
+<tr>
+<td>2026-111189</td>
+<td>已释放 memoryview 读到悬垂指针（CWE-416）</td>
+<td>只读了源码，未构造</td>
+</tr>
+<tr>
+<td>2026-111186</td>
+<td>序列化时字符串吃掉数字的预留空间（CWE-122）</td>
+<td>读过根因，未稳定触发</td>
+</tr>
+<tr>
+<td>2026-120505</td>
+<td>闭合 <code>]</code> 前的容量检查是 debug_assert</td>
+<td>读过根因</td>
+</tr>
+<tr>
+<td>2026-120506</td>
+<td>NumPy float64 数组预留不足</td>
+<td>量化了差额，未触发崩溃</td>
+</tr>
+</tbody>
+</table>
+<p>最后一条我有实测数字。CERT 的技术说明写得很清楚：<code>NumpyF64Array::write</code> 每个元素只预留 <code>size_of::&lt;f64&gt;()</code> 也就是 8 字节，但 float64 的 JSON 文本最长要 24 字节。我拿 <code>DBL_MAX</code> 填了一百万个元素：</p>
+<div class="highlight"><pre><span></span><code>n = 1,000,000
+输出长度        24,000,001 字节
+按 8 字节/元素预留  8,000,000 字节
+差额            16,000,001 字节 (3.0x)
+</code></pre></div>
+
+<p>每个元素欠预留 16 字节，量是确定的。但我这一百万个元素没有崩，分配器的容量余量把它吃掉了。CERT 说的触发条件是"编码输出跨过分配边界"，这是边界情形，靠填充凑不出来。<strong>我没能构造出稳定崩溃，所以不把它写成"我已复现 RCE"。</strong></p>
+<p>序列化那两条的根因是同一个模式，值得单独说，因为它比缓存投毒更容易在其他 Rust 项目里重犯：</p>
+<div class="highlight"><pre><span></span><code><span class="c1">// src/serialize/writer/num.rs</span>
+<span class="k">unsafe</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="fm">debug_assert!</span><span class="p">(</span><span class="n">buf</span><span class="p">.</span><span class="n">remaining_mut</span><span class="p">()</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">40</span><span class="p">);</span><span class="w">   </span><span class="c1">// ← release 构建里整行消失</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">buffer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="k">mut</span><span class="w"> </span><span class="o">*</span><span class="n">buf</span><span class="p">.</span><span class="n">as_mut_buffer_ptr</span><span class="p">().</span><span class="n">cast</span><span class="p">::</span><span class="o">&lt;</span><span class="n">zmij</span><span class="p">::</span><span class="n">Buffer</span><span class="o">&gt;</span><span class="p">();</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">res</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">buffer</span><span class="p">.</span><span class="n">format_finite</span><span class="p">(</span><span class="n">val</span><span class="p">);</span>
+<span class="w">    </span><span class="n">buf</span><span class="p">.</span><span class="n">advance_mut</span><span class="p">(</span><span class="n">res</span><span class="p">.</span><span class="n">len</span><span class="p">());</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><code>byteswriter.rs</code> 里 <code>put_u8</code> / <code>put_slice</code> / <code>put_bytes</code> 的前置检查也全是 <code>debug_assert!</code>。在 debug 构建里这些是断言，在 release 构建里是空。容量安全完全依赖调用方"先 reserve 再写"这个约定，而这个约定没有任何运行期兜底。<code>reserve_array</code> 按 <code>num_items * (128 + 16)</code> 一次性预留，嵌套时内层数组的括号和逗号会消耗外层配额，约定一旦算错，写就冲出去了。</p>
+<h2>这为什么比"解析错误"严重一个量级</h2>
+<p>普通的 JSON 库解析 bug，影响面停在"这一次请求解析出来的数据不对"。输入不可信，输出错了，顶多 400 回去。</p>
+<p>这里的差别在于缓存的<strong>生命周期跨请求</strong>。我把行为探测写成了循环，观察缓存槽位的增长：</p>
+<div class="highlight"><pre><span></span><code><span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">100000</span><span class="p">):</span>
+    <span class="n">orjson</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">({</span><span class="s1">&#39;k</span><span class="si">%d</span><span class="s1">&#39;</span> <span class="o">%</span> <span class="n">i</span><span class="p">:</span> <span class="mi">1</span><span class="p">})</span><span class="o">.</span><span class="n">encode</span><span class="p">())</span>
+</code></pre></div>
+
+<p>这一百万次里，每个长度不超过 64 字节的新键都会在进程里留下一个 <code>CachedKey</code>。它们是全局静态表的一部分，worker 不重启就不释放。这在设计上是对的，正因为不释放，重复键才不用反复建 Python str；但它同时带来两个后果：</p>
+<p>第一，攻击者的键一旦进入缓存，就在后续所有请求里持续有效，直到进程退出。第二，攻击者不需要自己的请求出问题——他可以让<strong>别人的</strong>请求解错。一个 worker 同时服务几百个会话时，"污染一次，后续全中"是默认形态。</p>
+<p>这也是为什么 JWT 那个例子特别值得看。JWT 之所以被认为安全，是因为签名覆盖了完整字节，中间人改不了 payload。但这里没有任何字节被改动，签名验证完美通过，<code>orjson.loads</code> 在解析阶段做了语义替换。<strong>签名保证的是"这串字节是可信方产出的"，它从来没保证"解析器会忠实翻译这串字节"。</strong> 这两件事在大多数安全模型里被当成同一件事，这个洞就是把它们撕开的地方。</p>
+<p>同样的模式还体现在 length 上限上：只有 <code>key.len() &lt;= 64</code> 的键才走缓存，超过 64 字节就老老实实 <code>str_to_pyobject!</code>。这行代码本身就承认了短键复用有风险边界，只是边界画在了长度上，而真正的风险在哈希不等价上。</p>
+<h2>换库的代价，我测了</h2>
+<p>公告建议迁到标准库或 pydantic_core。很多人卡在这里：orjson 比 stdlib 快约十倍，换回去业务扛不住。</p>
+<p>我把这个代价量了一遍。同一份 50 条记录的 payload，两万次调用：</p>
+<div class="highlight"><pre><span></span><code><span class="n">orjson</span><span class="o">.</span><span class="n">loads</span><span class="w">    </span><span class="mi">86333</span><span class="w"> </span><span class="n">ops</span><span class="o">/</span><span class="n">s</span><span class="w">   </span><span class="mf">11.58</span><span class="w"> </span><span class="n">us</span><span class="o">/</span><span class="n">op</span>
+<span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="w">      </span><span class="mi">29745</span><span class="w"> </span><span class="n">ops</span><span class="o">/</span><span class="n">s</span><span class="w">   </span><span class="mf">33.62</span><span class="w"> </span><span class="n">us</span><span class="o">/</span><span class="n">op</span><span class="w">     </span><span class="o">-&gt;</span><span class="w"> </span><span class="mf">2.9</span><span class="n">x</span>
+
+<span class="n">orjson</span><span class="o">.</span><span class="n">dumps</span><span class="w">   </span><span class="mi">235029</span><span class="w"> </span><span class="n">ops</span><span class="o">/</span><span class="n">s</span>
+<span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="w">      </span><span class="mi">22770</span><span class="w"> </span><span class="n">ops</span><span class="o">/</span><span class="n">s</span><span class="w">                   </span><span class="o">-&gt;</span><span class="w"> </span><span class="mf">10.3</span><span class="n">x</span>
+</code></pre></div>
+
+<p>结论比"快十倍"精确：<strong><code>dumps</code> 侧确实是 10 倍差距，但 <code>loads</code> 侧只有 2.9 倍。</strong> 如果瓶颈在解析入站请求（大部分 Web 服务是这样），迁移的痛感远小于想象。如果瓶颈在序列化大响应体，那才是真的疼，这种情况下 pydantic_core 比回退 stdlib 更合适。</p>
+<p>顺带一句：<code>meteorjson</code> 保留了 3.13 的 API，包括 NumPy 类型支持，这是 stdlib 和 pydantic_core 都不直接给的东西。它的维护承诺到 2027 年 5 月 31 日，之后不保证有人接手，博文自己写了"plan to migrate off meteorjson before the maintenance window closes"。把它当过渡，别当终点。</p>
+<h2>排查自己有没有踩到</h2>
+<p>依赖面比想象的宽。三千直接、一万七千间接，你可能没 <code>pip install orjson</code> 也中招了。</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># uv 项目</span>
+uv<span class="w"> </span>tree<span class="w"> </span>--frozen<span class="w"> </span>--invert<span class="w"> </span>--package<span class="w"> </span>orjson
+
+<span class="c1"># pip 项目（在 venv 里）</span>
+python3<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>show<span class="w"> </span>orjson<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span><span class="s2">&quot;Required-by: &quot;</span>
+</code></pre></div>
+
+<p><code>Required-by</code> 非空就是被人拖进来的。临时隔离可以装兼容层，让三方包的 <code>import orjson</code> 重定向到 meteorjson：</p>
+<div class="highlight"><pre><span></span><code>uv<span class="w"> </span>add<span class="w"> </span><span class="s1">&#39;meteorjson[orjson]&#39;</span>
+</code></pre></div>
+
+<p>注意兼容层只是重定向 import，原包还在环境里。要真正排除，<code>pyproject.toml</code> 里加：</p>
+<div class="highlight"><pre><span></span><code><span class="k">[tool.uv]</span>
+<span class="n">exclude-dependencies</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;orjson&quot;</span><span class="p">]</span>
+</code></pre></div>
+
+<p>还有一种低成本加固，跟换库无关：<strong>把序列化的嵌套深度卡在 200 层以下</strong>，这是 CERT 给的建议之一，正好对上 <code>array_close</code> 那条的触发条件。反序列化侧没法用深度兜住哈希碰撞，那部分只能靠换库。</p>
+<h2>我的看法</h2>
+<p>这个案子值得单独拎出来说的，不是"又一个库有洞"，是<strong>"性能优化的隐含契约被打穿了"</strong>。</p>
+<p>orjson 的整个反序列化快，是因为它在好几个地方做了同一件事：用 64 位哈希代替字符串比较、用 <code>debug_assert!</code> 代替运行期检查、用一次性预留代替逐次检查。这三件事在正常输入下都是对的，而且正是它们让 orjson 快。但它们共同的前提是"输入要么可信，要么深度有限"，这个前提在 Web 服务的入站路径上根本不成立。</p>
+<p>更值得琢磨的是披露过程。7 月 25 日发现，8 月 6 日第一次发邮件，之后 PSF 的 Seth Larson 和 Rust 基金会的 Jacob Finkelman 一起协调，OpenAI 独立发现后也来对接，CERT 在 10 月 26 日介入。维护者在 8 月 26 日回过一封邮件，没确认漏洞，也没给威胁模型，然后发了 3.12.0 和 3.13.0 两个新版本，一个都没修。11 月 17 日截止日无声到期，从 Trail of Bits 披露算起 103 天。</p>
+<p>结果是一个每天被下载八百万次的库，带着已知的提权路径继续分发，而 PyPI 上最新的 3.13.0 正是受影响版本，没有"升级一下就好"这个选项。</p>
+<p>我这边动作很简单：先跑上面那条 <code>pip show</code>，列出环境里所有间接依赖。如果 <code>Required-by</code> 有内容，而那个上游包又不急着更新，就直接上 meteorjson 的兼容层，然后用几个月时间把依赖树理顺。不为了十倍的 <code>dumps</code> 速度，留一个能让攻击者改写权限字段的解析器。</p>
+<h2>⚠️ 网络安全免责声明</h2>
+<p>本文内容仅供技术研究与安全学习之用。文中描述的漏洞分析、攻击链拆解和代码示例均基于公开披露的安全研究，旨在帮助开发者理解攻击原理、提升安全意识和防御能力。</p>
+<p>请勿将本文所述技术用于任何未经授权的安全测试、渗透攻击或非法用途。任何因滥用本文信息而造成的法律后果，由使用者自行承担，与本文作者无关。</p>
+<p>如发现系统安全漏洞，请通过合法渠道向相关厂商或平台报告，共同维护网络安全生态。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
