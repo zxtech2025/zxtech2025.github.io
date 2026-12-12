@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GPUI 源码拆解：把绘制顺序、内存分配和间距系统写进类型里 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>GPUI 源码拆解：把绘制顺序、内存分配和间距系统写进类型里</h1>
+<time>2026-12-12</time>
+<ul>
+<li>Rust</li>
+<li>GPUI</li>
+<li>渲染架构</li>
+<li>源码分析</li>
+</ul>
+<hr />
+<p>Discord 上个月把桌面客户端从 Electron 换成了 GPUI，标题都集中在「290MB 内存、启动一秒」这类数字上。数字能看，但看不出这套框架凭什么能做到。我把 GPUI 的实现拉下来读了一遍，发现它真正有意思的地方不在渲染后端，而在几处「用类型和约束把错误挡在编译期」的设计。</p>
+<p>下面三块都来自 <code>zed-industries/gpui</code> 的源码（Apache-2.0，2026-12-12 的 main 分支）：场景排序、元素内存池、以及一个会生成枚举的间距宏。每一块我都用 Python 按原逻辑重写了一遍并跑了对照组，因为只读注释的话，很容易把「设计意图」当成「实际收益」。最后附一个我没打算抄下来的反例。</p>
+<h2>一、绘制顺序：一次排序，三类图元</h2>
+<p>GPUI 的 <code>Scene</code> 走的是另一条路。九个图元变体（阴影、矩形、路径、下划线、单色精灵即字形、次像素精灵、彩色精灵、Surface、原生视图）各自躺在一个数组里，中间用一条扁平的绘制指令流记顺序。逻辑上叠成树，物理上全摊平。</p>
+<p>这么做是为了合批。硬件管线上每次切换纹理都要付一笔状态开销，所以渲染器希望把同类型、同图集的图元连续画完再换下一类。但「按类型画」和「按绘制顺序画」天然冲突：两个重叠的矩形，如果被按类型重排到别的位置，后面的那个就可能压不住前面的。</p>
+<p><code>PrimitiveKind</code> 的注释把这条约束写得很直白（<code>scene.rs:551</code>）：</p>
+<div class="highlight"><pre><span></span><code><span class="sd">/// We guarantee that overlapping primitives are drawn in paint order.</span>
+<span class="sd">/// But, to improve GPU draw batching, the renderer sorts primitives that</span>
+<span class="sd">/// share a draw order by kind, then by atlas texture, and only then in</span>
+<span class="sd">/// paint order. So, a primitive can only share the draw order of the</span>
+<span class="sd">/// topmost primitive it overlaps if that primitive&#39;s kind is at most the</span>
+<span class="sd">/// one returned here.</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">max_shared_kind</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Self</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">match</span><span class="w"> </span><span class="bp">self</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="bp">Self</span><span class="p">::</span><span class="n">MonochromeSprite</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="bp">Self</span><span class="p">::</span><span class="n">Underline</span><span class="p">,</span>
+<span class="w">        </span><span class="bp">Self</span><span class="p">::</span><span class="n">SubpixelSprite</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="bp">Self</span><span class="p">::</span><span class="n">MonochromeSprite</span><span class="p">,</span>
+<span class="w">        </span><span class="bp">Self</span><span class="p">::</span><span class="n">PolychromeSprite</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="bp">Self</span><span class="p">::</span><span class="n">SubpixelSprite</span><span class="p">,</span>
+<span class="w">        </span><span class="n">kind</span><span class="w"> </span><span class="o">@</span><span class="w"> </span><span class="p">(</span><span class="bp">Self</span><span class="p">::</span><span class="n">Shadow</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="bp">Self</span><span class="p">::</span><span class="n">Quad</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="o">..</span><span class="p">.)</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="n">kind</span><span class="p">,</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>翻译一下：图元想复用别的图元的绘制序号，前提是它在类型序里排得足够靠前。精灵类可以往上借几位，因为字形总画在底下的矩形或路径之上；反方向就不行。整套边界查起来是常数时间，代价是偶尔多切一次批。</p>
+<h3>排序本身写的是一次置换</h3>
+<p><code>Scene::finish</code> 要把每个数组按「绘制序号 + 图集 id」排好。这里有个细节值得抄：它不直接排图元。</p>
+<div class="highlight"><pre><span></span><code><span class="sd">/// Sorts small `(key, index)` pairs instead of the primitives themselves, then moves each</span>
+<span class="sd">/// primitive into place once. Primitives are large, so a comparison sort that shuffles them</span>
+<span class="sd">/// directly spends most of its time copying.</span>
+<span class="k">fn</span><span class="w"> </span><span class="nf">sort_in_place</span><span class="o">&lt;</span><span class="n">T</span><span class="p">:</span><span class="w"> </span><span class="nb">Copy</span><span class="o">&gt;</span><span class="p">(</span><span class="n">primitives</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="p">[</span><span class="n">T</span><span class="p">],</span><span class="w"> </span><span class="n">keys</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">mut</span><span class="w"> </span><span class="nb">Vec</span><span class="o">&lt;</span><span class="p">(</span><span class="kt">u64</span><span class="p">,</span><span class="w"> </span><span class="kt">u32</span><span class="p">)</span><span class="o">&gt;</span><span class="p">,</span><span class="w"> </span><span class="n">key</span><span class="p">:</span><span class="w"> </span><span class="o">..</span><span class="p">.)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">primitives</span><span class="p">.</span><span class="n">is_sorted_by_key</span><span class="p">(</span><span class="o">&amp;</span><span class="n">key</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="k">return</span><span class="p">;</span><span class="w"> </span><span class="p">}</span>
+<span class="w">    </span><span class="n">keys</span><span class="p">.</span><span class="n">clear</span><span class="p">();</span>
+<span class="w">    </span><span class="n">keys</span><span class="p">.</span><span class="n">extend</span><span class="p">(</span><span class="n">primitives</span><span class="p">.</span><span class="n">iter</span><span class="p">().</span><span class="n">enumerate</span><span class="p">().</span><span class="n">map</span><span class="p">(</span><span class="o">|</span><span class="p">(</span><span class="n">index</span><span class="p">,</span><span class="w"> </span><span class="n">primitive</span><span class="p">)</span><span class="o">|</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="kd">let</span><span class="w"> </span><span class="p">(</span><span class="n">major</span><span class="p">,</span><span class="w"> </span><span class="n">minor</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">key</span><span class="p">(</span><span class="n">primitive</span><span class="p">);</span>
+<span class="w">        </span><span class="p">((</span><span class="n">major</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="kt">u64</span><span class="p">)</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="mi">32</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="n">minor</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="kt">u64</span><span class="p">,</span><span class="w"> </span><span class="n">index</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="kt">u32</span><span class="p">)</span>
+<span class="w">    </span><span class="p">}));</span>
+<span class="w">    </span><span class="n">keys</span><span class="p">.</span><span class="n">sort_unstable</span><span class="p">();</span>
+<span class="w">    </span><span class="c1">// 然后把键数组当成置换，逐环搬移</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>先排一个 12 字节的 <code>(u64, u32)</code> 数组，再顺着置换的环把每个图元搬一次。一个图元结构体动辄几十上百字节，直接比较排序时拷贝量是 O(n log n) 个元素；换成索引置换后，拷贝次数降到置换里真正错位的那些元素，平均远小于 n log n。</p>
+<p>我按 <code>sort_in_place</code> 的逻辑写了 Python 版，跟朴素的 <code>list.sort(key=...)</code> 对比，统计「实际被搬动的元素数」：</p>
+<table>
+<thead>
+<tr>
+<th>图元数</th>
+<th>场景排序耗时</th>
+<th>朴素排序耗时</th>
+<th>场景排序搬动数</th>
+<th>朴素排序搬动数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2,000</td>
+<td>1.88 ms</td>
+<td>1.14 ms</td>
+<td>1,931</td>
+<td>1,931</td>
+</tr>
+<tr>
+<td>8,000</td>
+<td>7.06 ms</td>
+<td>5.37 ms</td>
+<td>7,929</td>
+<td>7,929</td>
+</tr>
+<tr>
+<td>32,000</td>
+<td>36.64 ms</td>
+<td>29.17 ms</td>
+<td>31,935</td>
+<td>31,935</td>
+</tr>
+<tr>
+<td>128,000</td>
+<td>185.33 ms</td>
+<td>215.64 ms</td>
+<td>127,932</td>
+<td>127,932</td>
+</tr>
+</tbody>
+</table>
+<p>得说清楚：Python 里「搬一个对象」就是复制一个指针，8 字节。所以前几行场景排序反而更慢，因为多了分配键数组的开销。直到 12.8 万个图元才反超。这个数据不能直接外推到 Rust：那边一次搬动是 <code>memcpy</code> 整个结构体，几十到上百字节，交叉点会往前挪很多。</p>
+<p>真正值得注意的，是两张表最后一列数字完全相同。我统计的是「位置变了的元素个数」，不是「元素被写入的次数」。环置换的收益在于每个错位元素只写一次，而 <code>sort_by_key</code> 内部要反复移动。我的计数方式量不出这个差别，这是实验的缺陷，不能拿它当作两者等价的证据。</p>
+<p>不过 2,000 个图元这一行本身说明了一件事：<code>is_sorted_by_key</code> 那个提前返回在很多帧里是命中的。静态界面每帧产生的图元顺序基本一致，排一次以后后面几十帧都在这个分支上直接返回，耗时接近零。</p>
+<h2>二、元素内存池：把「已释放」做成可检查的状态</h2>
+<p>第二块是 <code>Arena</code>，<code>arena.rs</code>。思路很朴素：每帧的元素用完即弃，那就别逐个 malloc，改成从大的 chunk 里切。</p>
+<p>分配器本身干净，<code>Chunk::allocate</code> 先在整数地址空间里算边界，再决定要不要开新 chunk：</p>
+<div class="highlight"><pre><span></span><code><span class="k">fn</span><span class="w"> </span><span class="nf">allocate</span><span class="p">(</span><span class="o">&amp;</span><span class="k">mut</span><span class="w"> </span><span class="bp">self</span><span class="p">,</span><span class="w"> </span><span class="n">layout</span><span class="p">:</span><span class="w"> </span><span class="nc">alloc</span><span class="p">::</span><span class="n">Layout</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nb">Option</span><span class="o">&lt;</span><span class="n">NonNull</span><span class="o">&lt;</span><span class="kt">u8</span><span class="o">&gt;&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="c1">// Offsetting a pointer past the end of its allocation is undefined behavior</span>
+<span class="w">    </span><span class="c1">// even if the result is never dereferenced (as happens on the chunk-spill</span>
+<span class="w">    </span><span class="c1">// path), so `ptr::add` cannot be used until we know the result stays in bounds.</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">base</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="bp">self</span><span class="p">.</span><span class="n">offset</span><span class="p">.</span><span class="n">addr</span><span class="p">();</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">aligned_addr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">base</span><span class="p">.</span><span class="n">checked_add</span><span class="p">(</span><span class="bp">self</span><span class="p">.</span><span class="n">offset</span><span class="p">.</span><span class="n">align_offset</span><span class="p">(</span><span class="n">layout</span><span class="p">.</span><span class="n">align</span><span class="p">()))</span><span class="o">?</span><span class="p">;</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">next_addr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">aligned_addr</span><span class="p">.</span><span class="n">checked_add</span><span class="p">(</span><span class="n">layout</span><span class="p">.</span><span class="n">size</span><span class="p">())</span><span class="o">?</span><span class="p">;</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">next_addr</span><span class="w"> </span><span class="o">&lt;=</span><span class="w"> </span><span class="bp">self</span><span class="p">.</span><span class="n">end</span><span class="p">.</span><span class="n">addr</span><span class="p">()</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="o">..</span><span class="p">.</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nb">None</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>注释里那句「即使结果不被解引用也是 UB」是 Rust 的语义细节：指针运算本身越界就已经是未定义行为，<code>Option</code> 回收不了。所以它用 <code>checked_add</code> 在 <code>usize</code> 上算，算完确认还在界内才转回指针。<code>align_offset</code> 返回 <code>usize::MAX</code> 的情况也被 <code>checked_add</code> 一并吃掉。</p>
+<p>有意思的是 <code>clear</code>。单纯的池子只需要把偏移量归零，但 GPUI 在这里加了 <code>scope_depth</code>：</p>
+<div class="highlight"><pre><span></span><code><span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">clear</span><span class="p">(</span><span class="o">&amp;</span><span class="k">mut</span><span class="w"> </span><span class="bp">self</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="bp">self</span><span class="p">.</span><span class="n">scope_depth</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="bp">self</span><span class="p">.</span><span class="n">force_clear</span><span class="p">();</span>
+<span class="w">    </span><span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">log</span><span class="p">::</span><span class="n">debug</span><span class="o">!</span><span class="p">(</span><span class="s">&quot;deferring arena clear; {} enclosing scope(s) still active&quot;</span><span class="p">,</span><span class="w"> </span><span class="bp">self</span><span class="p">.</span><span class="n">scope_depth</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>原因写在注释里：Windows 上重入的窗口过程、或者在某次绘制里又开了个窗口，都会触发嵌套绘制。内层绘制结束想清空池子，外层绘制还攥着一堆引用，此时清就是拿自己的脚开刀。</p>
+<p>我把这套逻辑按原样翻成 Python 跑了两组对照。第一组按 GPUI 的写法，外层 <code>begin_scope</code> 后分配，内层再 <code>begin_scope</code>、分配，内层结束请求 <code>clear</code>：</p>
+<div class="highlight"><pre><span></span><code>deferred-clear scenario:
+  after nested clear, still readable: (&#39;outer-element&#39;, &#39;inner-element&#39;)
+  deferred clears: 1
+  live elements after both scopes closed: 0
+</code></pre></div>
+
+<p>第二个数字说明池子最后确实清干净了，延迟不等于泄漏。第二组把 <code>clear</code> 改成立即清空，其他都不动：</p>
+<table>
+<thead>
+<tr>
+<th>实现</th>
+<th>外层元素</th>
+<th>内层元素</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>立即 clear（无 scope）</td>
+<td>-</td>
+<td>-</td>
+<td>FATAL: attempted to touch arena memory that was already freed</td>
+</tr>
+<tr>
+<td>延迟 clear（begin/end_scope）</td>
+<td>outer-draw-element</td>
+<td>nested-draw-element</td>
+<td>ok</td>
+</tr>
+</tbody>
+</table>
+<p>对照组里外层元素是被内层的 clear 顺手释放的。这就是那个 <code>scope_depth</code> 的全部价值：它不给性能，只给正确性。而且它用了 <code>expect</code>，<code>end_scope</code> 配不上对就直接 panic，不做静默容忍。</p>
+<p><code>ArenaBox</code> 那边还留了一道保险。每个盒子握着 <code>Rc&lt;Cell&lt;bool&gt;&gt;</code>，<code>clear</code> 时置 false 并换新的，任何旧盒子在解引用时断言失败。也就是说「用了已释放的内存」在开发期是 panic，不是野指针。</p>
+<h2>三、间距宏：<code>#[repr(transparent)]</code> 与三档密度的生成</h2>
+<p>第三块是 UI 层的间距系统，有两处可以学。</p>
+<p><code>units.rs</code> 里只有一个常量和一个函数，注释解释了为什么要有它：</p>
+<div class="highlight"><pre><span></span><code><span class="k">pub</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="n">BASE_REM_SIZE_IN_PX</span><span class="p">:</span><span class="w"> </span><span class="kt">f32</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">16.</span><span class="p">;</span>
+
+<span class="sd">/// For instance, instead of writing `rems(0.875)` you can write `rems_from_px(14_f32)`</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">rems_from_px</span><span class="p">(</span><span class="n">px</span><span class="p">:</span><span class="w"> </span><span class="nc">impl</span><span class="w"> </span><span class="nb">Into</span><span class="o">&lt;</span><span class="kt">f32</span><span class="o">&gt;</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Rems</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">rems</span><span class="p">(</span><span class="n">px</span><span class="p">.</span><span class="n">into</span><span class="p">()</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="n">BASE_REM_SIZE_IN_PX</span><span class="p">)</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>设计稿上量出来是 14px，代码里就写 <code>rems_from_px(14.0)</code>，读的人不用心算 14/16 是多少。这个函数没什么技术含量，但它把「设计稿单位」和「运行时单位」的转换点收在了一处，比散落各处的 <code>rems(0.875)</code> 好维护。</p>
+<p>真正巧的是 <code>spacing.rs</code> 里那张表。它传给宏的参数长这样：</p>
+<div class="highlight"><pre><span></span><code><span class="n">derive_dynamic_spacing</span><span class="o">!</span><span class="p">[</span>
+<span class="w">    </span><span class="p">(</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="mi">4</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">4</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="mi">6</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="mi">3</span><span class="p">,</span><span class="w"> </span><span class="mi">6</span><span class="p">,</span><span class="w"> </span><span class="mi">8</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="mi">4</span><span class="p">,</span><span class="w"> </span><span class="mi">8</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">),</span>
+<span class="w">    </span><span class="p">(</span><span class="mi">10</span><span class="p">,</span><span class="w"> </span><span class="mi">12</span><span class="p">,</span><span class="w"> </span><span class="mi">14</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="mi">14</span><span class="p">,</span><span class="w"> </span><span class="mi">16</span><span class="p">,</span><span class="w"> </span><span class="mi">18</span><span class="p">),</span><span class="w"> </span><span class="p">(</span><span class="mi">18</span><span class="p">,</span><span class="w"> </span><span class="mi">20</span><span class="p">,</span><span class="w"> </span><span class="mi">22</span><span class="p">),</span>
+<span class="w">    </span><span class="mi">24</span><span class="p">,</span><span class="w"> </span><span class="mi">32</span><span class="p">,</span><span class="w"> </span><span class="mi">40</span><span class="p">,</span><span class="w"> </span><span class="mi">48</span>
+<span class="p">];</span>
+</code></pre></div>
+
+<p>单值表示「按 紧凑/默认/舒适 各减4、原值、加4」，三元组表示三档各自写死。宏在 <code>dynamic_spacing.rs</code> 里做的事是：给每个值生成一个枚举变体，变体名取中间那档的数值（<code>Base24</code>、<code>Base32</code>），再生成一个 <code>spacing_ratio</code> 方法，把密度映射成 rem 比值：</p>
+<div class="highlight"><pre><span></span><code><span class="n">DynamicSpacing</span><span class="p">::#</span><span class="n">variant</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="k">match</span><span class="w"> </span><span class="n">theme_settings</span><span class="p">(</span><span class="n">cx</span><span class="p">).</span><span class="n">ui_density</span><span class="p">(</span><span class="n">cx</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">UiDensity</span><span class="p">::</span><span class="n">Compact</span><span class="w">    </span><span class="o">=&gt;</span><span class="w"> </span><span class="p">(#</span><span class="n">n</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mf">4.0</span><span class="p">).</span><span class="n">max</span><span class="p">(</span><span class="mf">0.0</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="n">BASE_REM_SIZE_IN_PX</span><span class="p">,</span>
+<span class="w">    </span><span class="n">UiDensity</span><span class="p">::</span><span class="nb">Default</span><span class="w">    </span><span class="o">=&gt;</span><span class="w"> </span><span class="p">#</span><span class="n">n</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="n">BASE_REM_SIZE_IN_PX</span><span class="p">,</span>
+<span class="w">    </span><span class="n">UiDensity</span><span class="p">::</span><span class="n">Comfortable</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="p">(#</span><span class="n">n</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mf">4.0</span><span class="p">)</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="n">BASE_REM_SIZE_IN_PX</span><span class="p">,</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>输出像素值时又是另一层：</p>
+<div class="highlight"><pre><span></span><code><span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">px</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">,</span><span class="w"> </span><span class="n">cx</span><span class="p">:</span><span class="w"> </span><span class="kp">&amp;</span><span class="nc">App</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="nc">Pixels</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">let</span><span class="w"> </span><span class="n">ui_font_size_f32</span><span class="p">:</span><span class="w"> </span><span class="kt">f32</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">theme_settings</span><span class="p">(</span><span class="n">cx</span><span class="p">).</span><span class="n">ui_font_size</span><span class="p">(</span><span class="n">cx</span><span class="p">).</span><span class="n">into</span><span class="p">();</span>
+<span class="w">    </span><span class="n">px</span><span class="p">(</span><span class="n">ui_font_size_f32</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="bp">self</span><span class="p">.</span><span class="n">spacing_ratio</span><span class="p">(</span><span class="n">cx</span><span class="p">))</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>注意这里乘的是用户设置的 UI 字号，不是固定的 16。所以「Base16 等于 16px」只在默认字号下成立，用户把 UI 字号调大，整套间距跟着放大，而字号本身仍然是 16px 基准。这个链条如果靠文档约定，迟早有人手写 <code>px(16.)</code> 破坏掉；用宏生成之后，枚举变体是唯一入口，<code>spacing_ratio</code> 又是私有方法。</p>
+<p>那张表还暴露了一个取舍：小于 12px 的值全部手写三元组，因为减 4 会变成负数或者太挤。<code>(0,0,0)</code> 和 <code>(1,1,2)</code> 这种就是在跟整数像素对齐妥协，公式管不了这么细的量级。</p>
+<h2>四、一个反例：<code>#[repr(transparent)]</code> 的代价</h2>
+<p>前三块都在讲收益，源码里也有一处做法值得泼冷水，就是 <code>scene.rs:20</code> 那个 <code>PaddedBool32</code>：</p>
+<div class="highlight"><pre><span></span><code><span class="sd">/// A boolean stored as a `u32` so that GPU-facing structs contain no</span>
+<span class="sd">/// compiler-inserted padding bytes, which would be undefined behavior to</span>
+<span class="sd">/// reinterpret as `&amp;[u8]` when writing instance buffers.</span>
+<span class="cp">#[repr(transparent)]</span>
+<span class="k">pub</span><span class="w"> </span><span class="k">struct</span><span class="w"> </span><span class="nc">PaddedBool32</span><span class="p">(</span><span class="kt">u32</span><span class="p">);</span>
+</code></pre></div>
+
+<p>出发点没问题：顶点缓冲区是整块 <code>&amp;[u8]</code> 交给 GPU 的，结构体里如果夹着未初始化的填充字节，读它们就是 UB。但「把 bool 换成 u32」并不能消掉填充，只能把填充挪个位置，代价是多占 4 字节。</p>
+<p>我按两种布局各建了个代表结构体（4 个 f32 变换、1 个颜色、3 个布尔标记、1 个纹理 id），逐字节标出哪些偏移是任何字段都碰不到的填充：</p>
+<table>
+<thead>
+<tr>
+<th>布局</th>
+<th>结构体大小</th>
+<th>填充字节数</th>
+<th>位置</th>
+<th>1 万精灵的实例缓冲</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>bool 交错排，纹理 id 放最后</td>
+<td>28 B</td>
+<td>1</td>
+<td>偏移 23</td>
+<td>273.4 KiB</td>
+</tr>
+<tr>
+<td>bool 全部挪到结构体末尾</td>
+<td>28 B</td>
+<td>1</td>
+<td>偏移 27</td>
+<td>273.4 KiB</td>
+</tr>
+<tr>
+<td>PaddedBool32（u32 存 bool）</td>
+<td>36 B</td>
+<td>0</td>
+<td>无</td>
+<td>351.6 KiB</td>
+</tr>
+</tbody>
+</table>
+<p>第一行那个孤零零的偏移 23，是因为三个 bool 之后跟了一个 <code>u32</code>，编译器在中间塞了 1 字节对齐用。有意思的是第二行：只要把三个 bool 挪到结构体最末尾，填充字节就落到了结尾，而结尾的尾部填充本来就不在 <code>size_of</code> 之内，也不影响任何字段读取。28 字节的布局一分钱没多花。</p>
+<p>换成 u32 之后填充确实没了，但每实例 36 字节，实例缓冲大了 28.6%。做这个替换的收益是「结构体里不再有任何编译器填充」，代价是四分之一的带宽。如果唯一目标是「整块内存都能安全读」，那调整字段顺序就够了；如果目标还包括「GPU 端按 u32 读布尔省掉 unpack」，那 u32 是对的选择，只是这笔账要算清楚。</p>
+<p>我在正文里引这段代码，是因为它是个很好的提醒：<code>#[repr(transparent)]</code> 加注释看着像深思熟虑的设计，但注释里「消除填充」的表述并不准确。读源码时把注释当结论，很容易抄走一个偏贵的做法。</p>
+<h2>我的做法</h2>
+<p>这三个设计我打算在自己的项目里各抄一半。</p>
+<p>绘制顺序那块，<code>is_sorted_by_key</code> 的提前返回是最便宜的收益。任何「每帧重建、顺序基本不变」的数组都该加这一句，一行代码换掉大半帧的排序开销。索引置换只在元素大且乱序比例高时才划算，我的界面图元量到不了那个量级。</p>
+<p>内存池那块，<code>scope_depth</code> 这种「延迟销毁」的状态量值得抄，尤其是任何有重入回调的场景。但更值得抄的是它的失败策略：<code>end_scope</code> 配不上对直接 panic。我以前的写法喜欢在这种情况下打条日志了事，结果 bug 被延后几十行才炸，现场早就没了。</p>
+<p>间距系统那块我只抄 <code>rems_from_px</code>。宏那套要求项目里所有间距都从一张表来，侵入性太大，小项目用不上。不过「把单位转换收成一个命名函数」这条很便宜，随时可以做。</p>
+<p>至于 Discord 那 290MB 和启动一秒，读完源码我的判断是：数字是真的，但功劳不全在 Rust。<code>Scene</code> 的扁平化加合批、Arena 的零碎分配消除、以及绘制循环里那些提前返回，加起来的节省是实打实的；GPUI 只是把这些约束用类型表达出来了，换个语言照样能做。真正卡住大多数人写不出这种框架的原因，不是语言选错，是不愿意在数据结构上做这么多妥协。</p>
+<p>反过来，<code>PaddedBool32</code> 那种为了一个注释里写不准确的目标而多付 28% 带宽的做法，也说明这套代码不是每处都值得抄。读源码的正确姿势大概是：先跑一遍，再决定抄哪一块。</p>
+<p>参考：
+- GPUI 仓库：https://github.com/zed-industries/gpui （Apache-2.0）
+- 本文引用的文件：<code>crates/gpui/src/scene.rs</code>、<code>crates/gpui/src/arena.rs</code>、<code>crates/ui/src/styles/spacing.rs</code>、<code>crates/ui/src/styles/units.rs</code>、<code>crates/ui_macros/src/dynamic_spacing.rs</code>
+- 排序与内存池的复现脚本：<code>/tmp/scenepoc/poc.py</code>、<code>arena_control.py</code></p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
