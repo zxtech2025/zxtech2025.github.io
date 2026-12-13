@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MediaTek mt_wifi 空密码接入 WPA3：六字节 WPS 尾部、全零主密钥与 40 亿状态的 LFSR - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>MediaTek mt_wifi 空密码接入 WPA3：六字节 WPS 尾部、全零主密钥与 40 亿状态的 LFSR</h1>
+<time>2026-12-13</time>
+<ul>
+<li>802.11</li>
+<li>无线安全</li>
+<li>固件逆向</li>
+<li>CVE</li>
+<li>内核驱动</li>
+</ul>
+<hr />
+<blockquote>
+<p>一条六字节的尾部，就能让一个没密码的网卡挂上你的 WPA3 网络。这不是协议设计错了，是内核里那个闭源驱动把「有没有通过校验」当成一个标记在记，而这个标记既写错时机、也从不擦除。</p>
+</blockquote>
+<p>先看结论：作者在自己家的 GL.iNet GL-MT6000（Flint 2，固件 4.11.4，mt_wifi 7.6.7.1）上，空口跑通了对 WPA3-only、开了 PMF、WPS 关着的网络的完整接入，最后拿到 DHCP 租约 <code>192.168.8.198</code>。整个过程不需要知道 Wi-Fi 密码，也不需要有个真实客户端正在旁边。用到的两个机制，一个是有据可查的 WPS 关联捷径，另一个是 32 位 LFSR 生成的 nonce：后者从 2009 年就在 Linux staging 驱动里，只是从来没人说过它在 WPA3 上到底带来了什么。</p>
+<p>原文是我照 oss-security 邮件列表里的链接抓下来读的，PoC 编号在文中照原样标注，方便对着看。</p>
+<h2>先把架构摆上台面：hostapd 不在，一切都在内核里</h2>
+<p>Linux 路由器的正常分工是两段：驱动搬帧，用户态的 hostapd 管登录，认证、四次握手、SAE、生成密钥全在 hostapd 里。hostapd 开源，过去二十年被翻烂了。</p>
+<p>mt_wifi 不这么干。它是一个闭源内核模块，自己解析每一个管理帧、自己跑 WPA2 和 WPA3 握手、自己实现 WPS、用自己的随机数发生器生成密钥，所有事都塞在 kernel 里。外面没人能读这段代码，除了第三方 OpenWrt 分支上流传出去的源码副本，作者引用链接指向的就是 7.6.6.1 的那份。</p>
+<p>这个架构差异就是整篇文章的因果链：hostapd 里二十年的审计经验，在这里等于零。</p>
+<h2>第一层：六字节的 WPS 尾部，把 RSN 校验整个跳过去</h2>
+<p>WPS 是「按一下路由器上的按钮」入网。想用 WPS 的客户端在关联请求里带一个 WPS 元素，这类客户端还没有密码，所以路由器的正确做法是：不校验它的 RSN 元素，接下来走 WPS 交换，而不是四次握手。hostapd 也这么干，但前提是这个网络确实开了 WPS。</p>
+<p>mt_wifi 不看这个前提。它在关联请求里发现 WPS 元素，就去读自己那个 <code>bWpsEnable</code> 标志，而这个标志对所有「SSID 可见、且没有限制成 WEP/TKIP」的网络都是开的。真实配置 <code>WscConfMode</code> 完全不参与判断。</p>
+<p>结果：任何这样的网络，WPS 开不开都一样，在关联请求里多塞六个字节 <code>dd 04 00 50 f2 04</code>，这个 station 就被标成 WPS 客户端，而走这个分支时，真正检查 RSN 元素的函数 <code>WPAValidateRSNIE</code> 被跳过。</p>
+<p>原文的四组对照很干净，目标是一个 WPA3-only、WPS 关闭、强制 PMF 的网络：</p>
+<table>
+<thead>
+<tr>
+<th>关联请求</th>
+<th>路由器回答</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>RSN 请求 WPA2</td>
+<td>拒绝（status 43）</td>
+</tr>
+<tr>
+<td>同样内容 + WPS 元素</td>
+<td><strong>接受（status 0）</strong></td>
+</tr>
+<tr>
+<td>无 RSN，只有 WPS 元素</td>
+<td><strong>接受（status 0）</strong></td>
+</tr>
+<tr>
+<td>无 RSN，无 WPS</td>
+<td>拒绝（status 10）</td>
+</tr>
+</tbody>
+</table>
+<p>差异只有一个尾部。之后 station 处于「已关联但没有密钥」状态：作者发了三个不加密的 ARP 请求，路由器的 ARP 表里出现了他编的 IP；把同样的请求打向接在路由器上的笔记本，笔记本的 ARP 表里也出现了。说明帧被转发进了有线 LAN。单靠这个洞只走一个方向：路由器对这个网络的发送计数器全程为 0，发送路径会检查握手是否完成，没完成就丢掉除握手帧以外的一切；接收路径只在「帧发往另一个无线客户端」时才做这个检查。</p>
+<p>这个跳跃最早的公开副本，作者找到了 2013 年的。</p>
+<h2>第二层：被拒绝的请求会留下标记，而标记没人擦</h2>
+<p>到这里还进不去，因为要拿到会话密钥，必须有完成的四次握手。驱动在这里又错了两处。</p>
+<p>第一处：一个 MAC 地址对应一条 station 记录，新来的关联请求不会从干净的记录开始。WPS 捷径能让 station 被接受，但路由器只会跟「记录里写着密码类 AKM（比如 SAE）」的 station 开始四次握手，而 WPS 分支恰好跳过了写这个字段的代码。于是同一个地址发两个请求：</p>
+<ol>
+<li>一个请求要 SAE、不带 WPS 元素、故意构造到被拒（省掉 PMF，路由器回 status 31）。驱动在拒绝之前已经把「SAE」写进记录了，拒绝之后没擦。</li>
+<li>一个请求带 WPS 元素。照旧被接受，上一个请求留下的「SAE」还在记录上。</li>
+</ol>
+<p>现在记录是「被接受 + 标记 SAE」，而路由器什么都没校验过。</p>
+<p>第二处：WPS 捷径跳过的远不止校验。同一个分支还跳过了把两个 MAC 地址拷进握手状态。主密钥也缺，在 WPA3 上它只在真实 SAE 交换结束时写入，而这里根本没做过 SAE。（WPA2 上主密钥就在被跳过的那个分支里，也没拷。）对真正的 WPS 客户端这无所谓，因为后面不会跑四次握手。可带着残留的「SAE」标记，驱动照样把握手建起来，一个 EAPOL-Start 帧就让它开始，全程没人检查主密钥是否被设过。驱动确实有一条「忽略来自 WPS 客户端的 EAPOL-Start」的规则，讽刺的是它只在 WPS 真的开着、而且只在主网络时才生效。</p>
+<p>所以这次握手的输入是：</p>
+<ul>
+<li>主密钥 = 32 个零字节</li>
+<li>路由器 MAC = <code>00:00:00:00:00:00</code></li>
+<li>客户端 MAC = <code>00:00:00:00:00:00</code></li>
+</ul>
+<p>回到会话密钥的五个输入：主密钥、路由器 nonce、客户端 nonce、两个 MAC。现在三个是常量，客户端 nonce 是自己的。唯一未知的是路由器 nonce。</p>
+<p>正常情况下路由器在 message 1 里把 nonce 发出来。这里 message 1 被发往握手状态里的客户端地址，也就是全零地址；驱动发帧前先在已连接 station 表里查目的地址，查不到，帧被丢掉。所以 nonce 从未上过空口，路由器日志里留下 <code>4Way-MSG1 timeout</code> 和那一串零。message 3 同理丢掉。</p>
+<p>如果 nonce 真是随机的，故事到此结束。它不是。</p>
+<h2>第三层：GenRandom 没有秘密输入，瓶颈只剩 tick</h2>
+<p>四次握手的 nonce 来自 <code>GenRandom</code>，实现照抄 802.11 标准里的示例 nonce 生成器：PRF-SHA1，密钥是一段「随机值」，输入是 MAC 地址和时间。问题是这里的密钥是 32 字节全零的缓冲区，时间是路由器的 tick 计数器，开机从固定值起、每秒涨 250。没有任何秘密进去。谁知道 MAC 和 tick，谁就能算出 nonce。</p>
+<p>正常握手这不算致命，因为 nonce 本来就明文传输，而且你还得知道主密钥。可这里主密钥就是 32 个零，nonce 是唯一剩下的未知量。作者把它反过来用：</p>
+<ol>
+<li>监听，等路由器给任何一个真实客户端发出普通的 message 1。拿其中的 ANonce 去试 tick 值，反推出路由器是在哪个 tick 生成的。</li>
+<li>紧接着跑自己的序列。路由器给自己挑的 nonce 只取决于那一刻的 tick（进哈希的 MAC 是全零那个），直接算出最可能的 128 个值。</li>
+<li>对每个猜测发 message 2、message 4，MIC 用该猜测算出的会话密钥，后面跟一个用它加密的 ARP 请求。猜错的路由器 MIC 校验不过、直接丢；猜对的路由器装密钥并回应，回应也能解开。</li>
+</ol>
+<p>实测输出（WPA3-only、强制 PMF、WPS 关闭，从一台没有权限的笔记本发起）：</p>
+<div class="highlight"><pre><span></span><code><span class="nl">clock</span><span class="p">:</span><span class="w"> </span><span class="n">ordinary</span><span class="w"> </span><span class="n">M1</span><span class="w"> </span><span class="k">on</span><span class="w"> </span><span class="o">[</span><span class="n">BSSID</span><span class="o">]</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="o">[</span><span class="n">a real client</span><span class="o">]</span><span class="p">,</span><span class="w"> </span><span class="n">ANonce</span><span class="w"> </span><span class="mi">044158</span><span class="n">d4</span><span class="p">...</span><span class="n">b227c5</span>
+<span class="n">clock</span><span class="w"> </span><span class="nl">recovered</span><span class="p">:</span><span class="w"> </span><span class="n">tick</span><span class="w"> </span><span class="mi">4295600425</span><span class="w"> </span><span class="n">slip</span><span class="w"> </span><span class="k">None</span><span class="w"> </span><span class="n">correction</span><span class="w"> </span><span class="o">+</span><span class="mi">4</span><span class="w"> </span><span class="n">ticks</span>
+<span class="n">authentication</span><span class="w"> </span><span class="n">status</span><span class="w"> </span><span class="mi">0</span>
+<span class="n">association</span><span class="w"> </span><span class="n">RSN</span><span class="err">{</span><span class="n">SAE</span><span class="p">,</span><span class="w"> </span><span class="n">caps</span><span class="w"> </span><span class="mi">0</span><span class="err">}:</span><span class="w"> </span><span class="p">(</span><span class="mi">31</span><span class="p">,</span><span class="w"> </span><span class="mi">9</span><span class="p">)</span>
+<span class="n">association</span><span class="w"> </span><span class="n">RSN</span><span class="err">{</span><span class="n">SAE</span><span class="p">,</span><span class="w"> </span><span class="n">PMF</span><span class="err">}</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="nl">WPS</span><span class="p">:</span><span class="w"> </span><span class="p">(</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">9</span><span class="p">)</span>
+<span class="n">attempt</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="n">phase</span><span class="w"> </span><span class="mi">1</span><span class="o">/</span><span class="mi">5</span><span class="err">:</span><span class="w"> </span><span class="n">replay</span><span class="w"> </span><span class="n">M2</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="n">M4</span><span class="w"> </span><span class="mi">2</span><span class="p">;</span><span class="w"> </span><span class="n">tick</span><span class="w"> </span><span class="n">centre</span><span class="w"> </span><span class="mi">4295600613</span><span class="p">;</span><span class="w"> </span><span class="mi">128</span><span class="w"> </span><span class="n">candidates</span>
+<span class="n">attempt</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="n">phase</span><span class="w"> </span><span class="mi">1</span><span class="err">:</span><span class="w"> </span><span class="n">sent</span><span class="w"> </span><span class="mi">40</span><span class="o">/</span><span class="mi">128</span><span class="w"> </span><span class="n">candidates</span><span class="w"> </span><span class="ow">in</span><span class="w"> </span><span class="mf">0.719</span><span class="w"> </span><span class="n">s</span>
+<span class="k">RESULT</span><span class="err">:</span><span class="w"> </span><span class="n">handshake</span><span class="w"> </span><span class="n">COMPLETED</span><span class="w"> </span><span class="k">with</span><span class="w"> </span><span class="n">PMK</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="o">^</span><span class="mi">32</span><span class="w"> </span><span class="ow">and</span><span class="w"> </span><span class="n">zero</span><span class="w"> </span><span class="n">addresses</span>
+<span class="n">ping</span><span class="w"> </span><span class="mi">1</span><span class="o">/</span><span class="mi">3</span><span class="err">:</span><span class="w"> </span><span class="n">encrypted</span><span class="w"> </span><span class="n">echo</span><span class="w"> </span><span class="n">reply</span><span class="w"> </span><span class="k">from</span><span class="w"> </span><span class="mf">192.168.8.1</span><span class="w"> </span><span class="ow">in</span><span class="w"> </span><span class="mf">12.3</span><span class="w"> </span><span class="n">ms</span>
+<span class="nl">DHCP</span><span class="p">:</span><span class="w"> </span><span class="n">leased</span><span class="w"> </span><span class="mf">192.168.8.198</span><span class="p">,</span><span class="w"> </span><span class="k">from</span><span class="w"> </span><span class="mf">192.168.8.1</span><span class="p">,</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="mi">43200</span><span class="w"> </span><span class="n">s</span>
+</code></pre></div>
+
+<p>对的猜测在头 40 个里，0.7 秒命中。路由器侧内核日志写着 <code>AP SETKEYS DONE(ra0) - AKMMap=WPA3PSK</code>，租约表多了一行：<code>192.168.8.198 this-shouldnt-happen</code>。</p>
+<p>在 WPA3-only 网络上，这个攻击需要一条路由器最近发给真实客户端的 message 1。如果恰好没人入网，可以逼一个客户端重连。PoC 也能从 beacon 时间戳估算 tick，但那条路作者没在硬件上跑。</p>
+<p>在 WPA2 网络上更省事，根本不需要客户端：路由器会向任何请求 WPA2 关联的地址发 message 1，PoC 自己就能拿到。</p>
+<p>作者也验证了内部一致性：从路由器内存里读出来的 nonce，和「先读一次 tick，再按 4 个 tick 的偏移构造」得到的结果相同；上面脚本最终确定的 nonce，就是路由器记录里存的那个。</p>
+<p>这个会话拿不到广播流量，因为组密钥在 message 3 里下发，而 message 3 永远到不了。点对点的双向流量正常。</p>
+<p>关于「能承受多少次错猜」，作者只试到 40 次，说了不知道。</p>
+<h2>顺手的两个：复用别人的 SAE 登录、猜开 LFSR</h2>
+<p>换一个思路，不猜 nonce 也行：复用一条已通过的 SAE 登录。</p>
+<p>WPA3 的密码在第一步认证就校验了，那步叫 SAE，会为这一次登录生成新的主密钥。SAE 慢，双方都会缓存一段时间，回头的客户端跳过 SAE，用 PMKID 引用缓存的主密钥。</p>
+<p>驱动对每个 MAC 地址维护一条「这个地址通过了 SAE」的记录。关联请求来了，它只检查这条记录存在，不检查 SAE 是不是刚为这个请求发生，也不要求带 PMKID。客户端离开时记录不删，也不随时间过期。</p>
+<p>于是：等一个 WPA3 客户端断开（或者把它踢掉，下面会说怎么踢），然后伪造它的 MAC 发开放认证和关联请求，RSN 里写 SAE、不带 PMKID。和前面一样，这个 station 的主密钥从没被拷进握手状态，握手用 32 个零跑；但这次地址是真的，message 1 和 3 正常发出，不需要猜任何东西。</p>
+<table>
+<thead>
+<tr>
+<th>步骤</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>从未登录过的地址发请求</td>
+<td>拒绝（status 1）</td>
+</tr>
+<tr>
+<td>真实客户端在线时用它的地址发</td>
+<td>对客户端无影响</td>
+</tr>
+<tr>
+<td>该客户端离开后再发</td>
+<td>接受（status 0），路由器发 message 1</td>
+</tr>
+<tr>
+<td>message 2，MIC 用零主密钥算</td>
+<td>路由器回 message 3</td>
+</tr>
+<tr>
+<td>message 4</td>
+<td>日志：<code>AP SETKEYS DONE ... AKMMap=WPA3PSK</code></td>
+</tr>
+</tbody>
+</table>
+<p>模拟环境里，登录三小时后记录依然有效。对路由器来说作者现在就是那个离开的客户端，拿着它的 MAC，能拿到同一个 DHCP 租约，也会套用它的按设备规则。作者停在握手完成，没有再走数据。前提是拿到一个「开机以来登录过、此刻不在线」的 MAC；真实客户端同时重连会变成竞态。</p>
+<p>另一条线更接近「把密码彻底绕开」：<code>RandomByte</code> 的实现全文如下，作者从二进制还原的。</p>
+<div class="highlight"><pre><span></span><code><span class="nl">state</span><span class="p">:</span><span class="w"> </span><span class="mi">32</span><span class="w"> </span><span class="n">bits</span><span class="p">.</span><span class="w"> </span><span class="n">If</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">0</span><span class="o">:</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">jiffies</span><span class="w">        </span><span class="cm">/* 唯一的播种 */</span>
+<span class="k">for</span><span class="w"> </span><span class="n">each</span><span class="w"> </span><span class="n">of</span><span class="w"> </span><span class="mi">8</span><span class="w"> </span><span class="n">output</span><span class="w"> </span><span class="n">bits</span><span class="o">:</span>
+<span class="w">    </span><span class="n">lsb</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="mi">1</span><span class="p">;</span><span class="w">  </span><span class="n">state</span><span class="w"> </span><span class="o">&gt;&gt;=</span><span class="w"> </span><span class="mi">1</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="n">lsb</span><span class="o">:</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="n">state</span><span class="w"> </span><span class="o">^</span><span class="w"> </span><span class="mh">0x4000002b</span><span class="p">)</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="mh">0x80000000</span>
+<span class="w">    </span><span class="n">output</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="n">output</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="mi">1</span><span class="p">)</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="n">lsb</span>
+</code></pre></div>
+
+<p>32 位 LFSR，<code>jiffies</code> 只在第一次调用时播种一次，之后每个「随机」字节都是它下一个输出。约 40 亿种状态，一个状态决定后面的一切。驱动里有 67 处调用它，包括保护管理帧的密钥、WPS 秘密、以及 WPA3。</p>
+<p>为什么 WPA3 最惨：SAE 里路由器从生成器取 <code>rand</code> 作接下来 32 字节、<code>mask</code> 作再后面 32 字节，然后把两者之和明文发出去（commit scalar）。截获一次 WPA3 登录，对 2³² 个状态各生成 64 字节、两半相加、和抓包里的 scalar 比。作者笔记本上跑到约 4.4 亿状态/秒，全量约 10 秒，他那一跑在 2.4 秒处命中。拿到 <code>rand</code> 和 <code>mask</code> 之后是纯算术：路由器发的元素是密码元素乘以 <code>mask</code> 再取负，反解出不带密码的密码元素；<code>rand</code>、密码元素、客户端两个公开值一起算出共享秘密，再得主密钥。工具会重算客户端本该发的 SAE confirm 值，和抓包里的一致，这是个有效的自校验。</p>
+<p>整个过程不发任何东西。而且路由器对任何发起 SAE 交换的一方都会回一个 scalar，不管对方有没有密码。</p>
+<p>组密钥同理：<code>GenRandom</code> 也生产组主密钥和组 nonce，两次调用背靠背，除非中间跨了一个 tick 边界，否则输入完全相同，于是组主密钥等于组 nonce。作者内存里看到 32 字节全等。他没继续恢复组密钥，但 <code>02_zero_pmk_wps_path.py</code> 依赖这一点。</p>
+<p>为了确认这个生成器的行为跟我的理解一致，我把上面那段 C 照着翻成 Python，跑了一组正反控制：</p>
+<div class="highlight"><pre><span></span><code><span class="n">MASK</span><span class="p">,</span> <span class="n">POLY</span><span class="p">,</span> <span class="n">HIGH</span> <span class="o">=</span> <span class="mh">0xFFFFFFFF</span><span class="p">,</span> <span class="mh">0x4000002B</span><span class="p">,</span> <span class="mh">0x80000000</span>
+
+<span class="k">class</span><span class="w"> </span><span class="nc">Lfsr</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">state</span><span class="p">):</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">state</span> <span class="o">=</span> <span class="n">state</span> <span class="o">&amp;</span> <span class="n">MASK</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">state</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s1">&#39;state 0 会按 jiffies 重新播种&#39;</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">byte</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">8</span><span class="p">):</span>
+            <span class="n">lsb</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">state</span> <span class="o">&amp;</span> <span class="mi">1</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">state</span> <span class="o">&gt;&gt;=</span> <span class="mi">1</span>
+            <span class="k">if</span> <span class="n">lsb</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">state</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">state</span> <span class="o">^</span> <span class="n">POLY</span><span class="p">)</span> <span class="o">|</span> <span class="n">HIGH</span>
+            <span class="n">out</span> <span class="o">=</span> <span class="p">(</span><span class="n">out</span> <span class="o">&lt;&lt;</span> <span class="mi">1</span><span class="p">)</span> <span class="o">|</span> <span class="n">lsb</span>
+        <span class="k">return</span> <span class="n">out</span> <span class="o">&amp;</span> <span class="mh">0xFF</span>
+</code></pre></div>
+
+<p>用种子 <code>0x12345678</code> 跑出来：</p>
+<div class="highlight"><pre><span></span><code><span class="n">seed</span><span class="w">        </span><span class="o">=</span><span class="w"> </span><span class="mh">0x12345678</span>
+<span class="n">rand</span><span class="p">[</span><span class="o">:</span><span class="mi">8</span><span class="p">]</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="mi">12</span><span class="n">d0569430fd13d3</span>
+<span class="n">mask</span><span class="p">[</span><span class="o">:</span><span class="mi">8</span><span class="p">]</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="n">a37e0832d9f84a7a</span>
+<span class="n">scalar</span><span class="p">[</span><span class="o">:</span><span class="mi">8</span><span class="p">]</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="n">b64e5ec70af55e4e</span>
+<span class="n">state</span><span class="w"> </span><span class="n">after</span><span class="w"> </span><span class="mi">32</span><span class="w"> </span><span class="n">bytes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mh">0xa169254b</span>
+<span class="n">brute</span><span class="w"> </span><span class="n">window</span><span class="w"> </span><span class="n">hit</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="mh">0x12345678</span>
+<span class="n">unique</span><span class="w"> </span><span class="n">match</span><span class="w">  </span><span class="o">-&gt;</span><span class="w"> </span><span class="kr">True</span>
+<span class="n">bit</span><span class="o">-</span><span class="n">flipped</span><span class="w"> </span><span class="n">scalar</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">None</span>
+<span class="n">no</span><span class="w"> </span><span class="n">early</span><span class="w"> </span><span class="kr">repeat</span><span class="w"> </span><span class="kr">in</span><span class="w"> </span><span class="mi">64</span><span class="w"> </span><span class="n">bytes</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="kr">True</span>
+</code></pre></div>
+
+<p>在 ±200 的窗口里暴力搜索，唯一命中原种子；把 scalar 翻一个比特就搜不到，说明匹配不是凑巧；64 字节内没有 8 字节重复，符合周期约 2³²−1 的预期。这里有个小差异要说明：我的演示代码对 256 位整数相加取低 256 位，真实实现对 P-256 曲线阶取模，所以数值不会和固件一致。我验的是「状态搜索 + 命中判定」这条逻辑，不是复现某个具体抓包。</p>
+<h2>踢人和打崩：PMF 与 NULL 解引用</h2>
+<p>PMF 的存在是为了一件具体的事：客户端换个 AP 重连时，路由器不能因为收到一个「看起来像新登录开始」的不加密帧就把这个客户端丢掉，它得用 SA Query 问一句「你还在吗」，没人应才删。mt_wifi 有两处直接删。</p>
+<p>一处是认证帧。一个不加密的认证帧，发送方写着一个在线客户端的地址，就能让驱动删掉那条记录。发往哪里决定哪种管用：</p>
+<table>
+<thead>
+<tr>
+<th>帧</th>
+<th>发往</th>
+<th>实测</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Authentication，algorithm 1（共享密钥，WEP 时代的，网络并不提供）</td>
+<td>客户端自己所在的网络</td>
+<td>硬件上，一个开着 PMF 的 WPA3 客户端 0.2 秒内丢记录</td>
+</tr>
+<tr>
+<td>Authentication，algorithm 0（开放）</td>
+<td>同一路由器的另一个网络，比如客户端在 5 GHz 时打 2.4 GHz</td>
+<td>硬件上，没有 PMF 的客户端 0.7 秒丢记录；有 PMF 的只在模拟里试过</td>
+</tr>
+</tbody>
+</table>
+<p>另一处是四地址帧。普通数据帧三个地址，中继用四个，意思是「我替地址 4 后面的设备转发」。拿另一个客户端的地址当地址 4 发一个这样的帧，驱动就认为这个客户端现在挂在你后面了，删掉它自己的记录。MediaTek 代码里发送方只需要开放认证，连密码和关联都不需要。GL.iNet 在作者这个固件上自己加了一道检查：网络选项 <code>wds=1</code>（他们的默认值）时，发送方必须完成过握手。作者实测，拿一个没有密钥的发送方打一台开 PMF 的手机，没删掉；<code>wds=0</code> 时这道检查不生效。</p>
+<p>但前面那个零主密钥攻击正好能完成一次「不需要密码的握手」，于是 GL.iNet 的检查被满足。作者把手机连到 5 GHz 的 WPA2 网络，对那个网络跑零主密钥攻击，再用它给出的会话发了三个加密的四地址帧：</p>
+<ul>
+<li>第一个帧之后，路由器开始用四地址格式给它发帧。</li>
+<li>第二个帧之后，路由器删掉了手机的记录，日志里有，但没通知手机。手机下一个帧收到「你未认证」。</li>
+<li>之后，发给手机的帧改发给作者，用作者的密钥加密。</li>
+</ul>
+<h2>两个 NULL 解引用，两三个帧换一次重启</h2>
+<p>驱动跑在内核里，NULL 解引用时这台路由器的内核设置了 <code>panic_on_oops</code>，直接重启。所有频段的所有客户端离线约 75 秒。两个洞都不需要密码，路由器回来后可以接着打。</p>
+<p>第一个在 <code>build_owe_dh_ie()</code>。OWE（Enhanced Open）是给无密码网络做加密的，关联请求和响应里交换 Diffie-Hellman 公钥。路由器没有开 OWE 也不影响。如果关联请求把 OWE 列在想要的 AKM 里、但不带 DH 元素，驱动照样要为自己的响应用一个从未分配过的结构去构造 DH 密钥，这是一次 NULL 解引用。WPA2 网络两帧：开放认证，然后一个同时列出密码类 AKM 和 OWE 的关联请求。WPA3-only 三帧，中间的关联请求被拒但留下「OWE」标记，然后一个带 WPS 元素的关联请求被接受。</p>
+<p>第二个在 <code>WPABuildPairMsg4()</code>。message 3 本该是路由器发、客户端回 message 4；驱动里两个角色都在，因为同一份代码也能让路由器当另一个网络的客户端。路由器这一侧把「长得像 message 3」的帧交给客户端角色代码，却不检查接口当前是什么角色。那段代码要构造 message 4，得去找「我连着的那个 AP」，而在一个 AP 上不存在。三帧，不需要密码：开放认证、一个普通的 WPA2 关联请求（路由器开始握手并明文发 message 1）、一个不加密的 message 3 形状的帧（MIC 全零、replay counter 比在用的大、路由器自己的 nonce 从 message 1 抄过来）。零 MIC 能过，是因为某些 key descriptor version 取值下驱动根本不计算 MIC；nonce 必须对上，因为客户端角色代码先比 nonce。</p>
+<p>两次的崩溃记录分别是：</p>
+<div class="highlight"><pre><span></span><code><span class="n">pc</span><span class="w"> </span><span class="err">:</span><span class="w"> </span><span class="n">build_owe_dh_ie</span><span class="o">+</span><span class="mh">0x3c</span><span class="o">/</span><span class="mh">0x118</span><span class="w"> </span><span class="o">[</span><span class="n">mt_wifi</span><span class="o">]</span>
+<span class="nl">x20</span><span class="p">:</span><span class="w"> </span><span class="mi">0000000000000000</span>
+<span class="n">Kernel</span><span class="w"> </span><span class="n">panic</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="nl">syncing</span><span class="p">:</span><span class="w"> </span><span class="n">Fatal</span><span class="w"> </span><span class="k">exception</span>
+</code></pre></div>
+
+<div class="highlight"><pre><span></span><code><span class="n">pc</span><span class="w"> </span><span class="err">:</span><span class="w"> </span><span class="n">WPABuildPairMsg4</span><span class="o">+</span><span class="mh">0x350</span><span class="o">/</span><span class="mh">0x928</span><span class="w"> </span><span class="o">[</span><span class="n">mt_wifi</span><span class="o">]</span>
+<span class="nl">x23</span><span class="p">:</span><span class="w"> </span><span class="mi">0000000000000000</span>
+<span class="n">PeerPairMsg3Action</span><span class="o">+</span><span class="mh">0x150</span><span class="o">/</span><span class="mh">0x3d8</span><span class="w"> </span><span class="o">[</span><span class="n">mt_wifi</span><span class="o">]</span>
+<span class="n">Kernel</span><span class="w"> </span><span class="n">panic</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="nl">syncing</span><span class="p">:</span><span class="w"> </span><span class="n">Fatal</span><span class="w"> </span><span class="k">exception</span><span class="w"> </span><span class="ow">in</span><span class="w"> </span><span class="n">interrupt</span>
+</code></pre></div>
+
+<h2>最后一处：一个分类字节被读了两次，两种读法</h2>
+<p>action 帧带一个分类字节，说明是什么请求。开了 PMF，大多数带请求的分类是 robust 的，客户端有密钥之后，路由器必须忽略未受保护的这类帧。</p>
+<p>驱动对同一个字节做了两个判断，读法不一样。先判断是不是 robust，读的是原值，不认识的值算「不 robust」，所以不要求保护。再挑处理函数，这一步把最高位清掉了。</p>
+<p>于是分类字节 0x85 在第一个检查里是「未知」，在第二个里是分类 5（无线测量）。作者向一个 WPA3-only 网络、用在线客户端的地址发未受保护的这类帧：</p>
+<table>
+<thead>
+<tr>
+<th>帧</th>
+<th>分类</th>
+<th>结果（3 轮全同）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>邻居报告请求</td>
+<td>0x05</td>
+<td>丢弃，日志 <code>NOT_ROBUST_UNICAST_FRAME</code></td>
+</tr>
+<tr>
+<td>同上</td>
+<td>0x85</td>
+<td><strong>被应答</strong>：路由器约 3 毫秒内向客户端发一个受保护的 action 帧（按大小看是邻居报告响应）</td>
+</tr>
+<tr>
+<td>SA Query 请求</td>
+<td>0x08</td>
+<td>丢弃，同样的日志</td>
+</tr>
+<tr>
+<td>同上</td>
+<td>0x88</td>
+<td>过了通用检查，进 SA Query 处理函数，它自己又检查一次，丢弃</td>
+</tr>
+</tbody>
+</table>
+<p>通用检查对所有分类都被绕过了。伪造帧最后有没有效果，取决于落进哪个处理函数：SA Query 会再查一遍，邻居报告不会。其他处理函数（块确认、网络管理、频谱管理、快速漫游、厂商帧）作者没逐个走。</p>
+<p>0x80 这一位在 802.11 里是「这个帧是因为接收方看不懂而返回的」标记，这样的帧本来就不该进请求处理函数。</p>
+<p>这也是 Wi-Fi 7 路由器的那个「技巧」：在 hostapd 管登录的固件里，驱动决定哪些 action 帧上送 hostapd，比较的也是原值。最高位被置上的帧不上送，落到驱动自己那个旧的分类处理函数里。作者只读了二进制没跑。如果读得没错，这一条重新打开了内存安全清单里的快速漫游请求、GAS 查询长度溢出、部分邻居报告条目，以及非内存安全清单里的快速漫游中继。</p>
+<h2>固件分布：修了源码，没修你手上的机器</h2>
+<p>这是全文最让人不痛快的一节，也是最实用的一节。</p>
+<ul>
+<li>明文注入那个（第 3 条）有 CVE 编号：CVE-2025-20674，DEVCORE 的 Wei-Che Kao 在 2025 年 10 月的 Hexacon 上讲的。MediaTek 7.6.7.3 源码里有修复（<code>mt_wifi/embedded/common/cmm_data.c</code> 第 6761–6771 行），8.3.1.2 也有。作者看过的所有 7.6.x 固件，任何厂商的，都不含这个修复。Wi-Fi 7 版本里 GL.iNet 的带修复，Xiaomi 的 BE5000 不带。</li>
+<li>踢人那条，CVE-2024-20137 大概覆盖 algorithm 1 那种形式。MediaTek 7.6.7.3 源码部分挡住了它（<code>mt_wifi/embedded/fsm/ap_mgmt_auth.c</code> 第 674–716 行），修不在作者的路由器固件里，而且在 MediaTek 更新的 8.3.1.2 源码里也缺。另一种「打别的网络」的形式，作者读过的所有版本都没修。</li>
+<li>LFSR 生成器那个 CVE-2023-32831 覆盖 WPS PIN 破解。看起来是 MediaTek 为它做的修复，保留了生成器本身。</li>
+<li>作者看过的固件镜像里，第 1、2、4、7、8 条一个都没修。</li>
+</ul>
+<p>NVD 这边能查到的三条，分数是这样的：CVE-2025-20674 是 9.8 CRITICAL（<code>AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H</code>），CVE-2024-20137 是 7.5 HIGH（只影响可用性），CVE-2023-32831 只有 5.5 MEDIUM，因为它的向量是 <code>AV:L/PR:L</code>，本地、需要权限。这个 5.5 恰好说明分数在这种场景里有多不靠谱：同一个随机数生成器，在 WPS 场景下只是「本地信息泄露」，被拿去喂 SAE 之后就是不用密码拿到 WPA3 主密钥。NVD 的评分是绑在单个 CVE 描述上的，不会跨场景重新算。</p>
+<h2>你到底该做什么</h2>
+<p>作者的结论很直接：这个驱动是垃圾，尽早换开源驱动，比如刷 OpenWrt。讽刺的是他用来测试的 MT6000 本身就是个很好的选择，换到 OpenWrt 后跑的是主线内核的 mt76 驱动加 hostapd。</p>
+<p>我自己会做这几件事：</p>
+<ol>
+<li><strong>先确认你手上那台是不是中招。</strong> 能在路由器 shell 里跑命令的，<code>lsmod | grep -i mt_wifi</code> 或者 <code>ls /lib/modules/$(uname -r)/ | grep mt_wifi</code>，有输出就是闭源 mt_wifi。已刷 OpenWrt 的看 <code>lsmod | grep mt76</code>，出现的是 mt76 就没事。两者都没输出，说明你用的是别的芯片方案，不在这一篇的范围内。</li>
+<li><strong>不要等固件。</strong> 这些洞不是「明天就有补丁」。修在 MediaTek 源码里、没进厂商固件，这是常态；更糟的是 Kick 那条的修复在 MediaTek 自己的更新源码里也缺了。等固件等于相信一个已经证明不会同步的供应商。</li>
+<li><strong>WPA2 用户别觉得事不关己。</strong> 零主密钥攻击在 WPA2 上更省事，不需要任何真实客户端在场。这篇里最严重的几条，跟 WPA3 没关系。</li>
+<li><strong>换不掉的话，把能收的收掉。</strong> SSID 隐藏不能救（那条路径对所有可见 SSID 生效，藏起来反而少一条入口）；开着 WPS 更糟但不是必要条件；唯一真正降低暴露面的是别让 mt_wifi 碰登录，也就是刷 OpenWrt。GL.iNet 用户至少升到 4.11.4 之后能拿到的新版本，<code>wds=1</code> 保持默认，那是他们自己加的那道握手检查。</li>
+</ol>
+<p>关于「AI 把门槛降低了」这句，作者的判断是：这些 bug 不微妙，LLM 降低做这类工作的门槛，所以他大概率不是第一个发现的。他还说了为什么跳过协调披露：有些 bug 修在了 MediaTek 源码里但从没进固件，至少有一个修复在 MediaTek 更新的源码里也缺，等待期不一定换来修复。这个理由是否足够，见仁见智；但把「修了源码没修固件」当成不等的依据，比单纯指责厂商不响应要站得住。</p>
+<h2>⚠️ 网络安全免责声明</h2>
+<p>本文内容仅供技术研究与安全学习之用。文中描述的漏洞分析、攻击链拆解和代码示例均基于公开披露的安全研究，旨在帮助开发者理解攻击原理、提升安全意识和防御能力。</p>
+<p>请勿将本文所述技术用于任何未经授权的安全测试、渗透攻击或非法用途。任何因滥用本文信息而造成的法律后果，由使用者自行承担，与本文作者无关。</p>
+<p>如发现系统安全漏洞，请通过合法渠道向相关厂商或平台报告，共同维护网络安全生态。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
