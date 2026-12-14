@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>一个 25 MB 的日志写出 287 GB：Antigravity CLI 的 LogProgress 每秒重写全文 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>一个 25 MB 的日志写出 287 GB：Antigravity CLI 的 LogProgress 每秒重写全文</h1>
+<time>2026-12-14</time>
+<ul>
+<li>AI编码助手</li>
+<li>性能分析</li>
+<li>文件IO</li>
+<li>Go</li>
+<li>内核</li>
+</ul>
+<hr />
+<blockquote>
+<p><code>~/.gemini/antigravity-cli/brain/&lt;会话&gt;/.system_generated/tasks/task-107.log</code> 这条文件，在一台跑着 agy 1.5.11 的 Linux 机器上被反复清空再重写，每秒一次，涨到 25 MB 之后还在重写，开机至今一共写了 287 GB。起因只是用户让一条 <code>run_command</code> 跑进了后台没结束。issue #1641 里的复现数据足够硬：报告者用 5 ms 一次采样看到文件大小在 0 和 25 MB 之间来回跳，<code>/proc/&lt;pid&gt;/io</code> 的 <code>write_bytes</code> 10 秒涨 252 MB。</p>
+</blockquote>
+<p>这事值得写，不在于「又一个 bug」。它把一个很普通的实现选择（读完整个文件、拼上新输出、再用 <code>WriteFile</code> 写回去）通过内核的 truncate-then-close 语义放大成了对 SSD 的持续损耗。而且这个实现选择现在还在 1.5.30 里，1.5.27、1.5.30 的 macOS / Windows / Linux 都有人独立复现。</p>
+<h2>事故本身：一条 orphaned 后台任务</h2>
+<p>原始报告（2026-11-18，issue 1641，标签 <code>bug</code>、<code>performance</code>、<code>comp:agent capabilities</code>，26 个反应）的时序是这样的：</p>
+<ol>
+<li><code>run_command</code> 带 <code>WaitMsBeforeAsync 5000</code> 进入后台，是个每秒重绘状态块的测试 runner</li>
+<li>模型那一轮在一分钟后结束（最后一次模型调用 21:01:40），没有人再读这个任务，也没人 cancel 它</li>
+<li>从那以后，agy 进程每秒把 <code>task-107.log</code> truncate 一次、把整个输出重写一遍</li>
+<li>文件以约 1 KB/s 的速度长到 25 MB，然后继续被整文件重写</li>
+</ol>
+<p>报告者的证据有三条：5 ms 间隔采样同一个 inode，看它在 6 秒内从 0 涨回 25 MB、以 1 MB 为台阶跳了 7 次；<code>/proc/&lt;pid&gt;/io</code> 的 <code>write_bytes</code> 10 秒涨 252 MB，开工至今 287 GB；同机其它 agy 进程只有 0–3 GB。他还顺手提了一句旁证：会话数据库不大（2.2 MB，180 步），但 WAL 每次状态更新重写同样的 4 页，那是另一个 issue（#1486），在这里只是配菜。</p>
+<p>他自己也引了 Google AI 论坛上的一条帖子：573 GB 写量为 38.9 MB 的日志，237,806 次回车刷新。论坛那边把原因归到 SQLite payload 重写，只怀疑是日志文件的问题；而 issue 1641 把这个顺序倒过来了，日志整文件重写才是主要来源，WAL 是次要的。</p>
+<h2>跨平台复现：3 个 OS，同一个函数</h2>
+<p>真正让这题变硬的，是评论区里几个人用不同手段把它独立验了一遍。</p>
+<p>Linux（1.5.30，coreutils 风格的最小复现）：先打 4.04 MB 的 burst（40,000 行 × 101 字节），然后每秒打 2 字节 <code>B\n</code>。日志稳定在 4,080,036 字节后，每 2.2 秒只长 6 字节，但 <code>write_bytes</code> 以 3.9–4.1 MB/s 涨：</p>
+<table>
+<thead>
+<tr>
+<th>区间</th>
+<th style="text-align: right;">Δ 日志大小</th>
+<th style="text-align: right;">Δ write_bytes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>22.8 s → 25.0 s</td>
+<td style="text-align: right;">+6 B</td>
+<td style="text-align: right;">+9,052,160 B</td>
+</tr>
+<tr>
+<td>25.0 s → 27.2 s</td>
+<td style="text-align: right;">+6 B</td>
+<td style="text-align: right;">+8,630,272 B</td>
+</tr>
+<tr>
+<td>27.2 s → 29.4 s</td>
+<td style="text-align: right;">+6 B</td>
+<td style="text-align: right;">+8,724,480 B</td>
+</tr>
+</tbody>
+</table>
+<p>斜率正好是「日志大小 × 1/s」。如果改成 append-only，这段应该是 2 B/s。</p>
+<p>macOS（Apple Silicon，agy 1.5.27，<code>agy acp</code> 模式）：burst 1 MB，之后每 1.2 秒 +50 KB，共 350 KB 新输出。<code>proc_pid_rusage</code> 的物理写 8,588 KB（24.5 倍），逻辑写 12,624 KB（36 倍），每个 tick 的增量跟当时日志大小完全对上。有人还在反汇编里找到了 <code>task.(*taskImpl).LogProgress</code>，说 1.5.27 和桌面版 <code>Antigravity.app 2.40.0</code> 的 <code>language_server</code> 里是同一段 544 字节的例程。</p>
+<p>Windows（11 x64，agy 1.5.30）：读 <code>Win32_Process.WriteTransferCount</code>。512 KB burst 之后每 tick 只给 45 字节，写入增量还是 961.4 KB/tick，约为日志大小的 2 倍（含 WAL 和 ACP 流）。用 PowerShell 就能跑，评论区给了完整脚本。</p>
+<p>最细的一条来自 syscall 层（fs_usage 抓的，macOS 1.5.30）：</p>
+<div class="highlight"><pre><span></span><code>open   F=76 (_WC_T______X___)  &lt;task-log&gt;
+write  F=76 B=0x86
+close  F=76
+
+open   F=76 (_WC_T______X___)  &lt;task-log&gt;
+write  F=76 B=0x86
+close  F=76
+</code></pre></div>
+
+<p><code>_WC_T</code> 里的 <code>T</code> 就是 <code>O_TRUNC</code>，没有 append 标志。每个 tick 都是 <code>open(O_TRUNC)</code> → <code>write(整个累积 buffer)</code> → <code>close()</code>，同一条 inode 从不变化。480 字节的文件，被请求写了 1,054 字节，放大 2.2 倍；这还是在小文件上，小文件时 quadratic 项不明显。</p>
+<h2>根因：两条分支都不用 O_APPEND</h2>
+<p>有人从桌面版 <code>language_server.exe</code>（Go 1.28 的 <code>pclntab</code> + 反汇编）把调用链整条挖出来了，两处缺陷叠在一起：</p>
+<p>调用方：<code>third_party/oneharness/internal/tools/run_command.go:569</code> 的 <code>(*runningCommand).waitInBackground</code> 建了个 1 s 的 <code>time.NewTicker</code>。同一个文件的 <code>:552</code> 里，<code>waitInBackground.func1</code> 取整份累积输出，跟上一份快照 <code>memequal</code> 比一下，然后把整个 buffer 过一遍 <code>goutils.ToValidUTF8StringWithReplacement</code>，调 <code>handle.LogProgress(ctx, fullOutput, true)</code>，注意第三个参数是 <code>overwrite = true</code>。</p>
+<p>被调用方：<code>third_party/gemini_coder/framework/task/task_handle.go:190</code> 的 <code>(*taskImpl).LogProgress(ctx, msg, overwrite)</code>：</p>
+<ul>
+<li><code>overwrite == true</code>（L202）：调 <code>t.logPath.WriteFile(ctx, []byte(msg), 0644)</code>，落到 <code>local.(*FS).WriteFile</code>（<code>third_party/oneharness/internal/fs/local/os.go:148</code>），用 <code>O_WRONLY|O_CREATE|O_TRUNC</code>（0x241）打开</li>
+<li><code>overwrite == false</code>（L196–L200）：先 <code>t.logPath.ReadFile(ctx)</code>，在内存里拼上新输出（<code>growslice</code>/<code>memmove</code>），再 <code>WriteFile</code> 一次，同样 <code>O_TRUNC</code>。也就是说两条分支都从头读写整个文件</li>
+</ul>
+<p>有意思的是这个包里已经有 <code>fs.Path.AppendFile</code> → <code>local.(*FS).AppendFile</code>（<code>os.go:165</code>，<code>O_WRONLY|O_CREATE|O_APPEND</code>，0x441），它被 <code>artifacts.(*TranscriptAppender).Append</code> 用着。所以修法很明确：<code>!overwrite</code> 分支直接换 <code>AppendFile</code>，<code>waitInBackground.func1</code> 记一个 <code>lastLoggedOffset</code>，只 append 新截出来的那一段。</p>
+<h2>为什么没有 fsync 也会写到盘上：内核替它写</h2>
+<p>这是我觉得整篇最有意思的一段。你可能会想：Linux 的 page cache 不是会合并重复的非 fsync 写吗，每秒 truncate 一次为什么还会落到闪存上？有人（1.5.30，Linux 6.8）把机制讲清楚了：</p>
+<p><code>LogProgress</code> 走的是 <code>local.(*FS).WriteFile</code>，它 open 时带 <code>O_TRUNC</code>，写完 close，不调用 <code>fsync</code>。正常情况下 page cache 会让脏页在 dirty-expiry 窗口里自己叠起来，但是 <strong>truncate-to-zero 之后紧跟一个 <code>close()</code>，会触发主流文件系统的 flush-on-close 启发式</strong>：</p>
+<ul>
+<li>ext4（默认 <code>auto_da_alloc</code>）：把已有文件 truncate 到 0 会置 <code>EXT4_STATE_DA_ALLOC_CLOSE</code>（<code>fs/ext4/inode.c</code>），<code>ext4_release_file()</code>（<code>fs/ext4/file.c</code>）在每次 close 时发起 writeback。他做了个 80 MB 的改写探针：<code>open(O_TRUNC)</code> + write + close 送到块设备 78 MB；不 close 只 <code>ftruncate</code> 是 5 MB</li>
+<li>Btrfs：truncate 到 0 会置 <code>BTRFS_INODE_FLUSH_ON_CLOSE</code>，在 <code>btrfs_release_file()</code>（<code>fs/btrfs/file.c</code>）里刷，没有 mount option 关得掉</li>
+</ul>
+<p>这就解释了为什么每个 1 秒的 tick 都能把 page cache 的合并作用打掉、把整份文件推到 flash。有人还在块设备层（<code>/sys/block/nvme0n1/stat</code> 的 sectors written）做了对照：不可压缩的 base64 burst，10 秒窗口 agy 的 <code>write_bytes</code> 涨 88.9 MiB，<code>cancelled_write_bytes</code> 为 0，NVMe 实写 69.1 MiB（3.12 MiB/s，空闲底约 0.09 MiB/s）；可压缩的重复行版本只落 2.6 MiB，原因是他讲清楚的 btrfs 压缩最小 extent。还有一条对照补得好：一个自己写 truncate+rewrite 脚本的组，<code>cancelled_write_bytes</code> 也是 0，说明 btrfs 是自己把每次重写都吐出去了，agy 不需要 fsync 才会花钱。</p>
+<h2>放大倍数量级：几十万到几百万倍</h2>
+<p>各人复现的窗口不同，得出的倍率差别极大，放在一起看才明白问题严重度：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th style="text-align: right;">新增输出</th>
+<th style="text-align: right;">实际写入</th>
+<th style="text-align: right;">放大</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2 MB 日志，6 个 8 B tick（Windows）</td>
+<td style="text-align: right;">48 B</td>
+<td style="text-align: right;">16,715,444 B</td>
+<td style="text-align: right;">~348,000×</td>
+</tr>
+<tr>
+<td>205 KB 日志，5 s 内容 40 B（Linux/Termux）</td>
+<td style="text-align: right;">40 B</td>
+<td style="text-align: right;">2,781,184 B</td>
+<td style="text-align: right;">~69,500×</td>
+</tr>
+<tr>
+<td>10.5 MB 日志，10 s 内 30 B（Ubuntu）</td>
+<td style="text-align: right;">30 B</td>
+<td style="text-align: right;">156,524,544 B</td>
+<td style="text-align: right;">~5,190,000×</td>
+</tr>
+</tbody>
+</table>
+<p>Ubuntu 那条把 <code>st_size == 0</code> 的 <code>O_TRUNC</code> 时刻也数出来了：10 秒里 10 次，正好 1.00/s，每次从 0 涨到 10.50 MB 用 ~8.5 ms，inode 不变。同时 <code>/sys/block/nvme0n1/stat</code> 的物理写在 10 秒内涨了 157,495,296 字节（15.02 MiB/s），<code>language_server</code> 的 <code>write_bytes</code> 是 156,524,544，两者基本吻合，说明不是 page cache 假账。</p>
+<p>倍率随日志大小变大而变大，这是 quadratic 的直接后果：每个 tick 花掉的是「当时的日志总大小」，总写入是 <code>r·T²/2</code>（r 是增长速度，T 是跑多久）。按 1 KB/s、1 s tick 算：</p>
+<table>
+<thead>
+<tr>
+<th>跑多久</th>
+<th style="text-align: right;">最终日志</th>
+<th style="text-align: right;">累计写</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>10 分钟</td>
+<td style="text-align: right;">0.6 MB</td>
+<td style="text-align: right;">0.18 GB</td>
+</tr>
+<tr>
+<td>30 分钟</td>
+<td style="text-align: right;">1.8 MB</td>
+<td style="text-align: right;">1.66 GB</td>
+</tr>
+<tr>
+<td>1 小时</td>
+<td style="text-align: right;">3.7 MB</td>
+<td style="text-align: right;">6.64 GB</td>
+</tr>
+<tr>
+<td>2 小时</td>
+<td style="text-align: right;">7.4 MB</td>
+<td style="text-align: right;">26.55 GB</td>
+</tr>
+</tbody>
+</table>
+<p>注释里那句「一个 dev server 每秒打 1 KB，头一小时就写 6.5 GB」就是这个数，我复算了一遍对得上（6.64 GB）。用报告者自己的数字验一下也行：25 MB 的日志、3.5 小时，如果大小线性涨到 25 MB，预期总写入 157.5 GB；扣掉实际上它很早就接近 25 MB 并维持在那（最后 3.2 小时基本是满大小在重写），287 GB 反推出来平均大小约 25 MB 的 1.8 倍——跟「涨到 25 MB 后平台期」的模型对得上（50% 平台期预期 236 GB，70% 预期 268 GB）。这个 1.8 倍不矛盾，它说明日志长得比线性快，很早就顶到 25 MB 了。</p>
+<h2>现实损耗：一天 125 GB，SSD 的 TBW 被这样烧</h2>
+<p>定量说完，说说落到真实机器上的数字。</p>
+<ul>
+<li>22 小时的会话，35 MB 的会话 DB、约 40 MB 的 <code>task-*.log</code>（最大 7.5 MB），累计 <code>write_bytes</code> 36.0 GB，约 900 倍</li>
+<li>20 小时，27 MB DB 加两个 5.3 MB 日志，累计 23.6 GB</li>
+<li>活跃会话（不到 24 小时）里，agy 单独很容易写到 &gt; 125 GB/天</li>
+<li>7 天正常 CLI 使用（就是普通的 build/test 流输出到后台任务）：259 个超 1 MB 的 <code>task-*.log</code>，其中 35 个超 10 MB，最大的约 20 MB</li>
+<li>一台 1 TB 的 Apple NVMe（<code>APPLE SSD AP1024Z</code>），SMART 显示 558 个通电小时内写了 79.17 TB（5% Percentage Used）；还找到一个 3h15m 跑出来 534 MB 的历史 task log</li>
+</ul>
+<p>有点讽刺的是报告者第 6 条：agy 现在没有任何配置项或 flag 能限制、关闭或重定向 task log 的持久化。也就是说，日常开 agy 的用户没有内置办法护住自己 SSD 的 TBW。</p>
+<h2>一个月没修：issue 的时间线</h2>
+<p>issue 是 11 月 18 日开的，11 月 18 日当天就被打了 <code>bug</code>、<code>performance</code>、<code>comp:agent capabilities</code> 三个标签，但直到 12 月 14 日（也就是写这篇文章的今天）还是 open。中间唯一一次状态变化是 12 月 14 日 09:40 又补了 <code>bug</code> 和 <code>1.5.30</code> 两个标签。评论区有人 12 月 13 日直接问「这都能一个月不修？」，12 月 14 日 @ 了维护者（<code>@haofan Please fix this. This is very bad</code>），到发稿时没有官方回复。</p>
+<p>这一个月里版本一路在走：1.5.11（原报告）→ 1.5.23（第一个人复现）→ 1.5.27（反汇编确认）→ 1.5.30（跨平台仍有），桌面版 <code>Antigravity.app 2.40.0</code> 的 <code>language_server</code> 也在。也就是说这不是漏网的某个构建，而是从 11 月中到 12 月中一路带着走的实现。</p>
+<p>时间线里还挂了三个交叉引用，都挺有信息量：</p>
+<ul>
+<li><code>#1486</code>（11 月 9 日开）：就是上面那个 WAL 放大</li>
+<li><code>#2093</code>（12 月 1 日）：后台任务结束通知把未截断的几百 MB stdout 塞进 <code>messages/*.json</code> 和 <code>conversations/*.db</code>，直接把 ACP 的 <code>session/load</code> 搞坏</li>
+<li><code>#573</code>（7 月 9 日开）：一个更早的并发相关 bug，<code>agy -p</code> 跟 3 个以上其它 CLI 并发时会挂死。号很小、日期很早，应该是按编号段被别人引过来的，跟本题无关</li>
+</ul>
+<p>上面 <code>#1486</code> 和 <code>#2093</code> 两条指向同一类毛病：<strong>「后台任务的输出」在实现上被当成一条可以无限长大的字符串，沿途每个落盘环节都按「整份重写」处理</strong>。这不是某一个函数的入参判断写错，而是整条链上没有人定义过「这份输出多大算大」。issue 1641 只是把最费钱的那一个环节量出来了。</p>
+<h2>顺带一提：WAL 那个 #1486 是另一码事</h2>
+<p>因为两条在 issue 里互相引，容易混。 #1486 说的是会话 <code>conversations/&lt;id&gt;.db-wal</code> 的放大：<code>PRAGMA page_size</code> 是 32768（32 KB 页），<code>wal_autocheckpoint</code> 1000，一次 3.6 MB 的会话在 10 分钟内往 WAL 写了 130.8 MB、只往 db 写了 6.2 MB；一个 WAL 周期 41 次 commit、145 帧，约 3.5 页（112 KB）一次 commit；<code>idx_steps_status</code> / <code>idx_steps_step_type</code> 两个索引在 41 次 commit 里被重写了 37 次。</p>
+<p>这两件事的放大倍数是不同数量级：WAL 是几十到上百倍，task log 整文件重写是几十万倍起。issue 1641 的作用正是把这层区分开：原报告把 SQLite payload 重写当主因，但把 task log 的整文件重写测出来后发现它才是主项。修的时候两条都要改，但优先级不一样。</p>
+<h2>我的做法</h2>
+<p>这题的修法在 issue 里已经写得很清楚了，我抄一下能落地的部分：</p>
+<p>如果你在用 agy，眼下没有开关能挡这个，只能从外部监控：</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># 看某个 agy 进程的累计物理写</span>
+awk<span class="w"> </span><span class="s1">&#39;{print $0}&#39;</span><span class="w"> </span>/proc/<span class="nv">$PID</span>/io<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-E<span class="w"> </span><span class="s1">&#39;write_bytes|wchar&#39;</span>
+<span class="c1"># 或者用 lsof 找出正在被反复 truncate 的 task log</span>
+ls<span class="w"> </span>-l<span class="w"> </span>~/.gemini/antigravity-cli/brain/*/.system_generated/tasks/task-*.log<span class="w"> </span><span class="p">|</span><span class="w"> </span>sort<span class="w"> </span>-k5<span class="w"> </span>-n<span class="w"> </span><span class="p">|</span><span class="w"> </span>tail<span class="w"> </span>-20
+</code></pre></div>
+
+<p>发现某个会话的 task log 超过几 MB 就直接删（它只被重写，删了不影响会话，<code>task-*.log</code> 是临时输出）。更长远的做法是盯着 issue 是否合并；有多个评论者指出 <code>fs.Path.AppendFile</code> 在同包里已经存在，修法不需要新造轮子。</p>
+<p>如果你是写服务端或 CLI 的人，这题有两个可移植的点：</p>
+<ol>
+<li>别用「读全文 + 写全文」，改成 <code>O_APPEND</code> 增量写。真要就地重写的话（比如覆盖状态块），在 <code>O_TRUNC</code> 之后别 <code>close</code> 再重开，至少可以避免 <code>ext4_release_file</code> 的 flush-on-close 启发式；不过最好还是别用整文件重写，它天生是 O(n²) 的</li>
+<li>长的、会流式输出的子进程要设大小上限。有人建议在写之前把 task log 的增量跟「上次已经写到哪」比，只写 delta。这个在 <code>LogProgress</code> 的那条调用链上改动很小（<code>waitInBackground.func1</code> 记 <code>lastLoggedOffset</code>）</li>
+</ol>
+<p>一句话总结：一个「读完重写」的便利写法，加上 Linux 文件系统的 truncate 语义，就能把 1 KB/s 的输出变成每小时几个 GB 的 SSD 写入。这锅既不在内核也不在某个库，是某个函数在没有限制地用最昂贵的 I/O 形态。在「后台流式命令」是常态的前提下，<code>O_APPEND</code> 和大小上限应该是默认，而不是额外优化。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
