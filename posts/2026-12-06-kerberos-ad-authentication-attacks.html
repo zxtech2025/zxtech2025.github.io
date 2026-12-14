@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kerberos 拆解：从 AS-REQ 到黄金票据，协议怎么跑、攻击从哪一步起步 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>Kerberos 拆解：从 AS-REQ 到黄金票据，协议怎么跑、攻击从哪一步起步</h1>
+<time>2026-12-06</time>
+<ul>
+<li>安全</li>
+<li>Kerberos</li>
+<li>ActiveDirectory</li>
+<li>内网渗透</li>
+<li>协议分析</li>
+</ul>
+<hr />
+<p>Kerberos 是 Active Directory 的认证基础。讲 Kerberos 攻击的文章很多，但大多聚焦单个技术点，很少把协议本身的流程和具体手法放在同一条线上讲。这篇想补的就是这个缺口：先讲协议怎么运行，再分析每一类攻击是在哪个环节起步。</p>
+<p>红队拿到域内立足点之后，要么拿它换更大权限，要么拿它做持久化。下面把每个场景都拆开，结合 Wireshark 与 Rubeus、Impacket、mimikatz，对着 AS-REQ/AS-REP、TGS-REQ/TGS-REP、AP-REQ/AP-REP 看流量——看了流量你才知道它为什么成功。</p>
+<h2>Kerberos 基础：谁在跟谁说话</h2>
+<p>Kerberos 认证协议规定了客户端（principal）如何与网络认证服务交互，并提供一套让各实体在建立安全网络连接前完成双向认证的机制。安全主体（security principal）从密钥分发中心（KDC）获取票据，在建立连接时把票据连同 authenticator 一起出示。票据就是客户端网络凭据的载体。</p>
+<p>几个必须先认识的部件：</p>
+<p><strong>域（Realm）</strong>：定义认证空间的域或管理边界，通常与特定网络或组织对应，例如 <code>lareslabs.local</code>。</p>
+<p><strong>主体（Principal）</strong>：唯一的安全实体，例如 realm 内以名称标识的用户或服务。可以是用户、工作站、服务器，也可以是服务（NFS、hosts 等）。AD 中每个实体都有唯一的 principal name，例如 <code>Elliot.a@Lareslabs.local</code>。</p>
+<p><strong>服务主体名称（SPN）</strong>：服务实例的唯一标识符。Kerberos 用 SPN 把服务实例与服务登录账户关联起来，例如 <code>CIFS/fs.Lareslabs.local</code>、<code>MSSQLSvc/SQL01.Lareslabs.local:1433</code>。SPN 记录在域内机器账户或用户账户的 <code>servicePrincipalName</code> 属性里——这一点后面讲 Kerberoasting 时是命门。</p>
+<p><strong>密钥分发中心（KDC）</strong>：部署在域控制器上，主要职责是在授权主体之间安全地分发密钥。KDC 提供两个服务，由域控制器的本地安全机构（LSA）自动启动：</p>
+<ul>
+<li><strong>认证服务（AS）</strong>：负责签发 TGT（ticket-granting ticket），用于连接本域或其他受信任域的 TGS。TGT 有有效期。</li>
+<li><strong>票据授予服务（TGS）</strong>：签发服务票据，让已认证的用户访问特定网络服务。TGS 收到 TGT 后先校验，再为请求的服务签发一张有时间限制的服务票据。</li>
+</ul>
+<p><strong>票据（Ticket）</strong>：加密结构，保证传输中的机密性与完整性。只有持有对应密钥的实体才能解密并校验。票据用「由用户密码派生的 Kerberos 密钥 + 附加数据」加密，有有效期但可以续期和复用。</p>
+<ul>
+<li><strong>TGT</strong>：初始认证阶段获得，用用户的长期密钥加密，之后申请服务票据无需重新输入凭据（单点登录）。</li>
+<li><strong>服务票据（ST）</strong>：在出示有效 TGT 并指明要访问的服务后由 TGS 签发，包含用户信息、服务信息、以及用于安全通信的会话密钥。</li>
+</ul>
+<p><strong>Authenticator</strong>：由客户端创建并加密的数据结构，用 KDC 下发的会话密钥加密。</p>
+<p><strong>特权属性证书（PAC）</strong>：Kerberos 是认证协议，不是授权协议，PAC 就是为此而生。几乎每张票据里都包含 PAC（作为 Authorization Data），编码了授权信息：组成员关系、附加凭据、配置文件与策略、以及安全元数据。服务端拿用户票据时可以从 PAC 里提取权限信息，无需再去查域控。</p>
+<h2>加密类型与消息格式</h2>
+<p>Kerberos V5 会针对具体场景选用不同加密算法（AES-256、RC4-HMAC 等）。理解加密类型很关键——<strong>很多攻击恰恰是利用了「降级到弱加密（RC4）」或「离线暴破用弱加密的票据」</strong>。</p>
+<p>一次完整的认证大致是这几步，对应三个来回：</p>
+<div class="highlight"><pre><span></span><code>AS-REQ →  AS-REP     (拿 TGT)
+TGS-REQ → TGS-REP    (拿服务票据)
+AP-REQ →  AP-REP     (访问服务)
+</code></pre></div>
+
+<p>KDC 不是单点，它是域控上 LSA 的一部分；它用「长期密钥」加密票据，而这个长期密钥是用户密码派生出来的——<strong>这就是所有离线攻击的物理基础</strong>。</p>
+<h2>攻击一：AS-REP Roasting（预认证关闭）</h2>
+<p>正常情况下，AS-REQ 需要客户端先用用户密钥加密一个时间戳证明「我知道密码」（预认证 / Pre-auth）。如果某个账户<strong>关闭了「需要预认证」</strong>（在 AD 账户属性里可设置），那 AS 就会直接返回一张加密的 AS-REP——里面包含一块用该用户密钥加密的数据。</p>
+<p>攻击者的动作：</p>
+<ol>
+<li>枚举「预认证关闭」的账户（无凭证也能发 AS-REQ）；</li>
+<li>拿到 AS-REP 里那块用用户密钥加密的数据；</li>
+<li>离线暴力破解——因为 AS 返回的数据是用用户 Long-term Key 加密的。</li>
+</ol>
+<h3>流量特征</h3>
+<p>Wireshark 里看：<code>AS-REQ</code> 不带 <code>PA-ENC-TIMESTAMP</code>（即无预认证数据）就能拿到 <code>AS-REP</code>，就是命中。用 Rubeus 的话：</p>
+<div class="highlight"><pre><span></span><code>Rubeus.exe<span class="w"> </span>asreproast<span class="w"> </span>/format:hashcat<span class="w"> </span>/outfile:asrep.txt
+</code></pre></div>
+
+<h2>攻击二：Kerberoasting（SPN + 用户密钥）</h2>
+<p>Kerberoasting 的对象是<strong>带 SPN 的账户</strong>。回顾一下：SPN 记录在机器账户或<strong>用户账户</strong>的 <code>servicePrincipalName</code> 属性里。如果一个服务是用普通用户账户跑的（而非机器账户），那这个账户的密码派生的密钥，就用来加密 TGS 签发的服务票据。</p>
+<p>流程：</p>
+<ol>
+<li>任意域用户（低权限就行）请求目标 SPN 的服务票据（TGS-REQ）；</li>
+<li>KDC 返回 TGS-REP，其中的服务票据用<strong>目标用户账户的密钥</strong>加密；</li>
+<li>攻击者离线暴力破解这张服务票据——因为它是用该账户 Long-term Key 加密的。</li>
+</ol>
+<p>关键点：<strong>Kerberoasting 不需要目标账户的密码，只要有域内一个合法用户身份，就能请求任意 SPN 的服务票据</strong>。所以「一个低权账户被拿下」就能把域内所有带 SPN 的用户账户离线暴破一遍。</p>
+<h3>流量特征</h3>
+<p>Wireshark 看 <code>TGS-REQ</code> 里的 <code>sname</code>（目标 SPN），<code>TGS-REP</code> 返回的票据 <code>Ticket</code> 字段是加密的。用 Impacket：</p>
+<div class="highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">impacket.krb5.kerberosv5</span><span class="w"> </span><span class="kn">import</span> <span class="n">getKerberosTGS</span>
+</code></pre></div>
+
+<p>或用现成工具：</p>
+<div class="highlight"><pre><span></span><code>GetUserSPNs.py<span class="w"> </span>domain/user:pass<span class="w"> </span>-request
+</code></pre></div>
+
+<h2>攻击三：黄金票据（伪造 TGT）</h2>
+<p>前面两类是靠「离线暴破弱加密」。黄金票据的层级更高：<strong>如果你拿到了 KRBTGT 账户的哈希</strong>，你就能自己伪造任意 TGT。</p>
+<p>原理：TGT 是用 KRBTGT 的密钥加密的。KDC 检查票据时，只要能解开 KRBTGT 加密的部分、PAC 里的组信息合法，就信任你。有了 KRBTGT 密钥，攻击者可以造一张「属于任意用户、属于任意组（包括 Domain Admins）」的 TGT，然后——</p>
+<ul>
+<li>不需要该用户密码；</li>
+<li>不需要该账户在场；</li>
+<li>可以直接申请任意服务的服务票据。</li>
+</ul>
+<p><strong>这是域内持久化的天花板</strong>。KRBTGT 的密码改一次还不够（因为旧密钥在有效期内仍被接受），微软的建议是改两次。</p>
+<h3>流量特征</h3>
+<p>AP-REQ 里带的 TGT 被 KDC 直接接受——如果你的 TGT 是伪造的，但 KDC 解开了、认了，说明 KRBTGT 已泄漏。用 mimikatz：</p>
+<div class="highlight"><pre><span></span><code>kerberos::golden<span class="w"> </span>/user:Administrator<span class="w"> </span>/domain:lareslabs.local<span class="w"> </span>/sid:S-1-5-21-...<span class="w"> </span>/krbtgt:&lt;hash&gt;<span class="w"> </span>/id:500<span class="w"> </span>/ptt
+</code></pre></div>
+
+<h2>攻击四：白银票据（伪造 ST）</h2>
+<p>白银票据是黄金票据的「服务级版本」：不需要 KRBTGT，只需要<strong>目标服务账户的密钥</strong>（比如某台机器的机器账户密钥）。伪造一张服务票据去访问那台机器上的服务（CIFS、好家伙等），在流量里它看起来是合法的。</p>
+<p>和黄金的区别：</p>
+<ul>
+<li>黄金篡改 TGT → 可申请任意服务；</li>
+<li>白银伪造特定服务的 ST → 只能打那一个服务，但门槛更低（拿到机器账户密钥就行）。</li>
+</ul>
+<h2>这些攻击在哪一步起步</h2>
+<p>把协议流程和攻击对上，就是一张很清晰的图：</p>
+<table>
+<thead>
+<tr>
+<th>攻击</th>
+<th>利用哪个环节</th>
+<th>依赖</th>
+<th>所需权限</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AS-REP Roasting</td>
+<td>AS 返回的加密 AS-REP</td>
+<td>预认证关闭的账户</td>
+<td>无凭证</td>
+</tr>
+<tr>
+<td>Kerberoasting</td>
+<td>TGS 返回的加密 ST</td>
+<td>带 SPN 的用户账户</td>
+<td>任意域用户</td>
+</tr>
+<tr>
+<td>黄金票据</td>
+<td>伪造 TGT</td>
+<td>KRBTGT 密钥</td>
+<td>已控制域控</td>
+</tr>
+<tr>
+<td>白银票据</td>
+<td>伪造 ST</td>
+<td>目标服务账户密钥</td>
+<td>已控制某台机</td>
+</tr>
+</tbody>
+</table>
+<p>一句话总结：<strong>Kerberos 的每个加密票据都用「某个长期密钥」加密，而长期密钥要么能离线暴破（弱口令 / RC4），要么能被窃取（KRBTGT / 机器账户）</strong>。理解了「用谁的密钥加密什么票据」，四类攻击就都串起来了。</p>
+<h2>防御</h2>
+<p>对应的防守点其实也很清楚：</p>
+<ol>
+<li><strong>AS-REP Roasting</strong>：检查并启用「需要预认证」，别关。查所有 <code>userAccountControl &amp; 0x400000 == 0</code> 的账户。</li>
+<li><strong>Kerberoasting</strong>：别用弱口令的服务账户（尤其是带 SPN 的用户账户）；尽量用机器账户或 gMSA；监控「短时间内大量 TGS-REQ」的异常行为。</li>
+<li><strong>黄金票据</strong>：保护 KRBTGT（定期改两次密码）、限制域控访问、监控伪造 TGT 的特征（如 rid 500、异常 PAC）。</li>
+<li><strong>弱加密</strong>：禁用 RC4（<code>msDS-SupportedEncryptionTypes</code>），限制 AES-only。</li>
+<li><strong>监控</strong>：对 AD 的 Kerberos 流量做基线与异常检测——大量 AS-REQ 无预认证、大量 TGS-REQ 指向高权限 SPN，都是典型信号。</li>
+</ol>
+<h2>结语</h2>
+<p>Kerberos 的复杂性不在密码学本身，而在「票据 + 密钥 + 委托」这一整套结构里塞进了太多可被利用的边界。看完流量再看攻击，你会发现每一类攻击都不是「猜出来的技巧」，而是同一套设计假设在不同环节被绕开：<strong>用「谁都有某个长期密钥」这件事，换来单点登录，也换来了离线暴破和票据伪造的面</strong>。防守方要盯的，也永远是这几条线。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>

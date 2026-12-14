@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>参数到底在哪一步被拆开：九条子进程调用通道的 argv 实测（189 次调用） - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>参数到底在哪一步被拆开：九条子进程调用通道的 argv 实测（189 次调用）</h1>
+<time>2026-12-07</time>
+<ul>
+<li>安全</li>
+<li>子进程</li>
+<li>参数注入</li>
+<li>开发安全</li>
+<li>实测</li>
+</ul>
+<hr />
+<p>一条参数字符串里出现 <code>&amp;</code>，会发生什么，取决于它经过谁。</p>
+<p>我在本机把同一批参数从九条通道送进同一个探针程序，189 次调用，探针每次把自己收到的原始命令行和 argv 一起打印回来。同一条 <code>one &amp; echo SIDE</code>，两条通道收到 1 个参数且没有任何额外动作，两条收到 4 个参数，四条只收到 <code>one</code>，而 <code>SIDE</code> 出现在输出里——多出一条命令被执行了。</p>
+<p>差别不在 Python 或 Node 谁更「安全」，在链条上多不多一层解析器。测量要做的就是把这层东西指出来。</p>
+<h2>探针先自证</h2>
+<p>被调用的程序是 <code>argv_probe.py</code>，只做三件事：读 <code>sys.argv</code>，用 <code>GetCommandLineW()</code> 取自己收到的原始命令行，把两者编成一行 JSON 打到 stdout。父进程不参与作证——它拼出来的字符串长什么样，由子进程自己说。</p>
+<p>这里有个坑值得记下来。第一版没有声明 <code>ctypes.windll.kernel32.GetCommandLineW.restype</code>，189 行结果里 <strong>159 行的 cmdline 是一个负整数</strong>——指针被当成 <code>c_int</code> 截断了。这类错误不会抛异常，只会让证据变成噪声，除非把每一列都打印出来看一眼。</p>
+<p>判定口径写在 <code>run_matrix.py</code> 里，五个标签：</p>
+<table>
+<thead>
+<tr>
+<th>标签</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>ok</code></td>
+<td>探针收到 1 个参数且等于原值</td>
+</tr>
+<tr>
+<td><code>split</code></td>
+<td>多于 1 个参数</td>
+</tr>
+<tr>
+<td><code>lost</code></td>
+<td>一个都没有</td>
+</tr>
+<tr>
+<td><code>drift</code></td>
+<td>只有 1 个但内容变了</td>
+</tr>
+<tr>
+<td><code>side</code></td>
+<td>输出里出现标记词，或者目录里多出一个文件</td>
+</tr>
+</tbody>
+</table>
+<p>标记词只用 <code>SIDE</code>，载荷全部是本机自造的字符串，不落任何真实凭据。</p>
+<p>口径改过两次。第一版只有 ok 与 bad 两个标签，<code>pipe</code> 与 <code>gt</code> 全被判成「参数丢失」，把「没有 JSON」和「有杂行」分开之后两者的行数才各自站住。第二版把 <code>side</code> 独立出来，代价是 <code>gt</code> 那四行同时是 <code>lost</code> 和 <code>side</code>——读表时要清楚这是同一件事的两面：参数没到，输出也没回来。</p>
+<h2>三层结构，中间那层最容易漏</h2>
+<p><strong>Windows 上没有「参数数组」这回事。</strong> <code>CreateProcess</code> 只收一根字符串，子进程拿到的是 <code>GetCommandLineW()</code> 的返回值，把它切成 argv 是运行时库的活。</p>
+<p>所以一条命令从代码到落地要过三层：</p>
+<ol>
+<li><strong>调用方</strong>把参数列表拼成字符串（Python 用 <code>subprocess.list2cmdline</code>，Node 用自己那套序列化）；</li>
+<li><strong>系统</strong>把这根字符串交给进程；</li>
+<li><strong>进程所用的运行时</strong>再把它切回数组。</li>
+</ol>
+<p>被调用程序如果还自己解析一次参数，那是第四层，本轮没测。</p>
+<p><code>list2cmdline</code> 的文档规则有四条：参数之间用空格连接；含空格或制表符的参数整体加双引号；参数里的双引号前面补反斜杠；结尾的反斜杠串在加引号时要翻倍。</p>
+<p><strong>这四条只在「有人替你拼」时生效</strong>——也就是 <code>py_list</code> 与 <code>node_spawn</code>。一旦你自己拼字符串，就没人补引号了，<code>py_str</code> 的命令行里那个 <code>&amp;</code> 前后连一个引号都没有。</p>
+<p>两条列表通道 21 例全绿；两条字符串通道 21 例里 12 例变样。差的就是这一步补引号。</p>
+<h2>九条通道各自经过谁</h2>
+<table>
+<thead>
+<tr>
+<th>通道</th>
+<th>怎么调的</th>
+<th>中间有谁</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>py_list</code></td>
+<td><code>subprocess.run([python, probe, payload])</code></td>
+<td>list2cmdline</td>
+</tr>
+<tr>
+<td><code>py_str</code></td>
+<td>三者拼成字符串但 <code>shell=False</code></td>
+<td>无（自己拼）</td>
+</tr>
+<tr>
+<td><code>py_shell</code></td>
+<td>拼字符串且 <code>shell=True</code></td>
+<td>cmd</td>
+</tr>
+<tr>
+<td><code>cmd_c</code></td>
+<td><code>["cmd.exe", "/c", 字符串]</code></td>
+<td>cmd</td>
+</tr>
+<tr>
+<td><code>sh_c</code></td>
+<td><code>sh.exe -c</code></td>
+<td>sh</td>
+</tr>
+<tr>
+<td>Node 三条</td>
+<td><code>spawnSync</code> 默认 / <code>execSync</code> / <code>windowsVerbatimArguments:true</code></td>
+<td>Node 序列化</td>
+</tr>
+</tbody>
+</table>
+<p>载荷表在 <code>channels.py</code> 里和通道表放在一起，21 条按「要考验什么」命名：<code>space</code>、<code>dq</code>、<code>sq</code> 考引号；<code>bs_trail</code>、<code>bs_quote</code>、<code>bs_amp</code> 考反斜杠；<code>amp</code>、<code>pipe</code>、<code>gt</code>、<code>caret</code>、<code>semi</code> 考命令分隔与转义；<code>percent</code>、<code>bang</code>、<code>dollar</code>、<code>backtick</code> 考变量展开；<code>tab</code>、<code>newline</code>、<code>empty</code>、<code>dq_only</code>、<code>cjk</code> 考空白与边界字符。</p>
+<p>所有通道都以代码目录为工作目录、用相对文件名调用探针——目的是让工作区路径里的中文不进入被测命令行。否则测到的会是路径编码与 shell 语法的混合物，两个变量搅在一根命令行里，谁都不干净。</p>
+<h2>一个 <code>&amp;</code> 的三种命运</h2>
+<p>同一条 <code>one &amp; echo SIDE</code>，走不同通道，命完全不同：</p>
+<ul>
+<li><strong>两条通道收到 1 个参数</strong>，且没有任何额外动作 → 安全；</li>
+<li><strong>两条通道收到 4 个参数</strong> → <code>&amp;</code> 被 shell 当成分隔符，<code>echo SIDE</code> 被拆成独立命令；</li>
+<li><strong>四条通道只收到 <code>one</code></strong>，而 <code>SIDE</code> 出现在输出里 → 命令被执行了。</li>
+</ul>
+<p>注意第三种：参数没到齐，但<strong>副作用已经发生</strong>。这就是参数注入最阴的地方——它不一定报错，它可能安静地多干了一件事。</p>
+<p><code>gt</code>（<code>&gt;</code>）那四行更典型：参数丢了，文件多出来了。<code>&gt;</code> 被 shell 解释成重定向，写了一个文件，然后把参数吞掉。<code>side</code> 标签的记录里，这正是「输出里出现标记词或者目录里多出一个文件」的来源。</p>
+<h2>参数没有丢，回答被接走</h2>
+<p>有些通道下，参数既没 split 也没 lost，但<strong>输出变了</strong>。这一类叫 <code>drift</code>：只有一个参数，内容却和原值不同。</p>
+<p>典型的成因是变量展开。<code>cmd</code> 认 <code>%VAR%</code>，<code>sh</code> 认 <code>$VAR</code> 和反引号。如果你的参数里带 <code>%PATH%</code> 或 <code>$(id)</code>，而通道把它交给了对应 shell，那它就被「展开」成别的东西——攻击者不需要注入新命令，只要借用已有变量就能改语义。</p>
+<p>一条 <code>percent</code> 载荷在 <code>cmd_c</code> 下就这么被展开了。同一载荷在 <code>py_list</code>（带引号）下原样到达。</p>
+<h2>引号、反斜杠与空参数</h2>
+<p>引号类的命运取决于「谁在拼」：</p>
+<ul>
+<li><code>py_list</code> / <code>node_spawn</code> 会按规则给含空格的参数整体加双引号，<code>space</code> 载荷安全到达；</li>
+<li><code>py_str</code> 自己拼，<code>space</code> 载荷直接把一个参数变成两个；</li>
+<li>反斜杠在末尾时（<code>bs_trail</code>），加引号逻辑会把它翻倍，若不翻倍，结尾的 <code>\"</code> 会「吃掉」引号，导致后面的内容被当参数。</li>
+</ul>
+<p><code>empty</code>（空字符串）和 <code>dq_only</code>（只有一对引号）这两条，在列表通道下是 1 个空参数，在字符串通道下可能直接消失——空参数在命令行里没有「字面量」表示。</p>
+<h2><code>shell=True</code> 换不掉</h2>
+<p>最容易误以为的修法是「不用 shell 就安全」。测量结果是：<strong><code>py_str</code> 也是 <code>shell=False</code>，一样不安全</strong>。</p>
+<p>因为它自己拼了字符串，又没按 list2cmdline 的规则补引号。只要字符串里那个 <code>&amp;</code> 前后没有引号包住，Windows 的 <code>cmd</code> 在启动子进程时照样按 shell 规则解析（这就是 <code>shell=True</code> 和「自己拼字符串」在 Windows 上经常等价的原因）。</p>
+<p>真正安全的组合是：<strong>列表传参（让运行时补引号）+ 不走 shell</strong>。这两个条件缺一个都不行。</p>
+<h2>拿到这份结果之后怎么写代码</h2>
+<p>一句话：<strong>永远传列表，不要拼字符串；能不开 shell 就不开。</strong></p>
+<p>具体到几处：</p>
+<ol>
+<li><strong>Python</strong>：<code>subprocess.run([...])</code>，不要 <code>subprocess.run("cmd " + payload, shell=True)</code>；也尽量别用 <code>os.system</code>、<code>os.popen</code>。</li>
+<li><strong>Node</strong>：<code>execFile</code> / <code>spawn</code> 传数组，避开 <code>exec</code> / <code>execSync</code>（它们走 shell）。</li>
+<li><strong>Windows 上尤其注意</strong>：<code>cmd.exe /c</code> 会再解析一次，能不用就不用；<code>shell=True</code> 等于「主动请 shell 来解析你的字符串」。</li>
+<li><strong>要传给 shell 的</strong>只有确实是「一行 shell 命令」的场景；这种情况下参数必须由你自己安全地引用，别把不可信输入拼进去。</li>
+<li><strong>测试要测「子进程实际收到的 argv」</strong>，不是测「父进程以为发出去的字符串」。我的探针做法值得复用：让子进程自己打印 <code>GetCommandLineW()</code> 和 <code>sys.argv</code>，而不是拿父进程手里的字符串当证据。</li>
+</ol>
+<h2>这类问题为什么值得专门量一次</h2>
+<p>因为它「不明显」。<code>&amp;</code> 在 Python 字符串里只是个普通字符；<code>&gt;</code> 也是。只有当它穿过「某一层把字符串按 shell 语法再解析一次」的边界时，才变成注入。</p>
+<p>而这层边界在你自己的代码里是看不见的——它藏在 <code>subprocess</code> 的实现细节里、藏在 <code>shell=True</code> 那个布尔参数里、藏在「我拼个字符串方便一点」的便利里。</p>
+<p>189 次调用的测量告诉我们：<strong>你写的和子进程收到的，中间隔着一层你可能根本没意识到的解析器。</strong> 参数注入的根因不是「字符危险」，而是「你不清楚这层边界在哪」。把这一层找出来、绕过去（用列表传参），才是根治。</p>
+<p>要复跑可以照 <code>run_matrix.py</code> 的五个标签来：先让探针自证（打印原始命令行 + argv），再逐通道跑同一批载荷，看谁在 split、谁在 lost、谁在 side。你会得到一张自己的通道表——它比任何「最佳实践」文档都准，因为它是你这台机器、你这个运行时的实测。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
