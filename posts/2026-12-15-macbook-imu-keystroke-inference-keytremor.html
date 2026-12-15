@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MacBook 的加速度计在偷听你打字：keytremor 实测 87.9% 字符还原率 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>MacBook 的加速度计在偷听你打字：keytremor 实测 87.9% 字符还原率</h1>
+<time>2026-12-15</time>
+<ul>
+<li>硬件安全</li>
+<li>侧信道</li>
+<li>macOS</li>
+<li>逆向</li>
+<li>IMU</li>
+</ul>
+<hr />
+<blockquote>
+<p>在 MacBook Air M5 / macOS 26.6.2 上，任意一个普通进程不需要 root、不弹权限框、不在「隐私与安全性」里留下任何记录，就能以约 800 Hz 读完机身里的加速度计和陀螺仪。按 130 ms 一个窗口切开这些振动，用一个 10 秒就能训完的残差 CNN 分类，配合系统自带的 <code>HIDIdleTime</code> 拿按键时刻，keytremor 在没见过的会话上还原出 87.9% 的字符，单词正确率 69.3%。盲猜的基准是 3.2%。</p>
+</blockquote>
+<p>这不是一个概念验证。它带完整的留一法评估、一个控制组审计（把陀螺仪挪开 7.3 秒，准确率立刻掉回 35%），以及一个能告诉你「谁打开过传感器」的无特权检测工具。</p>
+<h2>攻击的原点：一个不用授权的 IO 设备</h2>
+<p>坑在 Apple Silicon 的 SPU（Sensor Processing Unit）上。加速度计和陀螺仪挂成 HID 设备，<code>PrimaryUsagePage</code> 是 0xFF00，<code>PrimaryUsage</code> 3 是加速度计、9 是陀螺仪。用 <code>IOHIDDeviceOpen</code> 打开它，约 800 Hz 的 report 就直接流出来了。</p>
+<p>关键是：打开它不触发 TCC。不需要 Input Monitoring，不需要 Accessibility，不需要 root，「隐私与安全性」里不会多一行。同一台机器上，一个会弹窗要麦克风权限的 App，和一个偷偷读 IMU 的脚本，设置界面上看起来完全不一样：后者是隐形的。</p>
+<p>作者的实测口径很明确：</p>
+<div class="highlight"><pre><span></span><code>keytremor whoreads          # 列出当前持有加速度计/陀螺仪的进程
+keytremor whoreads --watch --notify   # 轮询，新出现的客户端弹通知
+</code></pre></div>
+
+<p>第一行命令背后是 <code>ioreg -l -w0 -r -c AppleSPUHIDDevice</code>，逐个找 <code>IOUserClientCreator = "pid N, name"</code> 属性。这玩意不需要 sudo，<code>uid 501</code> 的身份就能读到。基线状态这台机器上只有 <code>WindowServer</code> 和 <code>locationd</code> 持有，其余进程一律标 <code>OTHER</code>。</p>
+<p>这段检测能力有它自己的边界，作者写得很老实：走 <code>IOHIDEventSystemClient</code> 的读者不产生自己的 user client，它的事件是经 <code>WindowServer</code> 的 <code>IOHIDEventServiceUserClient</code> 转发进来的，<code>ioreg</code> 看不出订阅者是谁。另外 <code>--watch</code> 是 2 秒轮询，不是中断通知（这些节点不支持 unprivileged 的 interest notification），打开又关得快的读者会被漏掉。进程名来自内核的短命令名，可以改名伪造，pid 才是可信的部分。</p>
+<h2>信号长什么样，以及 130 ms 窗口的来历</h2>
+<p>按下一个键，机身会弯折、扭转，量级是「百分之几个 g」。陀螺仪抓扭转，加速度计抓敲击。取每个按键下降沿前 20 ms 到后 110 ms 的窗口，重采样到 800 Hz，20 Hz 高通滤波，然后送进分类器。12 个会话一共 17,458 次按键，场地分桌面（desk）、大腿（lap）、毛巾（towel）三种。</p>
+<p>模型是个残差 CNN。作者跑了嵌套模型选择，比较了 kNN、普通 CNN、InceptionTime（BRUTUS 原文用的架构）、梯度提升和带上下文编码的版本：</p>
+<table>
+<thead>
+<tr>
+<th>模型</th>
+<th style="text-align: right;">top-1</th>
+<th style="text-align: right;">top-3</th>
+<th style="text-align: right;">balanced</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>kNN</td>
+<td style="text-align: right;">12.1%</td>
+<td style="text-align: right;">25.8%</td>
+<td style="text-align: right;">7.2%</td>
+</tr>
+<tr>
+<td>CNN（3 块，基线）</td>
+<td style="text-align: right;">27.8%</td>
+<td style="text-align: right;">51.9%</td>
+<td style="text-align: right;">20.2%</td>
+</tr>
+<tr>
+<td>rescnn+aug</td>
+<td style="text-align: right;">31.4%</td>
+<td style="text-align: right;">56.3%</td>
+<td style="text-align: right;">25.0%</td>
+</tr>
+<tr>
+<td>inception+aug</td>
+<td style="text-align: right;">30.3%</td>
+<td style="text-align: right;">54.3%</td>
+<td style="text-align: right;">23.2%</td>
+</tr>
+<tr>
+<td>nested 单 seed</td>
+<td style="text-align: right;">31.5%</td>
+<td style="text-align: right;">56.1%</td>
+<td style="text-align: right;">25.5%</td>
+</tr>
+<tr>
+<td>nested + 3 seed 集成</td>
+<td style="text-align: right;">33.4%</td>
+<td style="text-align: right;">58.3%</td>
+<td style="text-align: right;">26.9%</td>
+</tr>
+<tr>
+<td>盲猜</td>
+<td style="text-align: right;">3.2%</td>
+<td style="text-align: right;">9.7%</td>
+<td style="text-align: right;">—</td>
+</tr>
+</tbody>
+</table>
+<p>注意到「top-1 会被最常按的空格键抬高」这件事，作者专门列了 balanced accuracy（每类召回的平均），因为均匀随机基线是 3.2%，而按真实打字分布的多数类基线是 15.3%。用 top-1 对比盲猜是不公平的，用 balanced 才对。这个细节很多论文会跳过。</p>
+<p>模型的选法也是严格的：每个外层折只用自己那部分训练会话做内层两次 session-disjoint 的交叉验证来选模型，选中之后重新用 3 个种子训一遍集成，然后在那一个留出会话上测一次。上面表的候选行是单种子在同一批外层折上的分数，作者特意标注「只看候选行然后挑最高的那个，等于在测试折上调参」。</p>
+<h2>陀螺仪那 +29.5 分，作者怀疑自己作弊然后审了一遍</h2>
+<p>加速度计单独跑，7 个同时录了陀螺仪的会话上是 38.4% top-1；加上陀螺仪是 67.9%。涨了 29.5 个点，大得可疑，于是作者做了三个控制：</p>
+<table>
+<thead>
+<tr>
+<th>控制组</th>
+<th style="text-align: right;">top-1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>只用陀螺仪，不用加速度计</td>
+<td style="text-align: right;">66.6%</td>
+</tr>
+<tr>
+<td>陀螺仪相对按键错开 7.3 秒</td>
+<td style="text-align: right;">35.2%</td>
+</tr>
+<tr>
+<td>同一会话内把陀螺仪的按键间顺序打乱</td>
+<td style="text-align: right;">35.0%</td>
+</tr>
+</tbody>
+</table>
+<p>增益在陀螺仪和按键不再对齐的瞬间就消失了，说明这 29.5 分来自按键本身，不是某种时间或会话层面的伪影。桌面场景增益最大（+48 点），大腿 +21 点。作者给出的解释是机身的扭转对每个键位都不一样，而陀螺仪对这一维比加速度计敏感。</p>
+<p>同一套严苛口径下加语言模型：单词正确率 69.3%，字符准确率 87.9%。语言模型的词表来自公有领域的古腾堡小说，绝不用打字语料，词边界是自己根据分类器的空格/逗号/句号概率和两边的词联合解码出来的：LM 知道按了几个键、在哪一行结尾，但不知道空格在哪。</p>
+<h2>一个容易踩的坑：论文式划分会把数字抬高</h2>
+<p>很多 IMU 按键推断的论文把按键打乱后随机切分成训练和测试集。这样同一个会话（同一天、同一姿势、同一机身接触面）既在训练里也在测试里，数字会好看得多。按这种论文式划分，keytremor 的字符准确率能跑到 94.0%，top-1 到 76.8%。</p>
+<p>作者把这两个数字都列出来，但明确说「这不是我报的头条数字」。它报的是留一会话：测试会话的场地和姿势跟训练时都不一样。这个差别具体到表面是：</p>
+<table>
+<thead>
+<tr>
+<th>表面</th>
+<th style="text-align: right;">nested top-1</th>
+<th style="text-align: right;">balanced</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>桌面</td>
+<td style="text-align: right;">27.5%</td>
+<td style="text-align: right;">18.4%</td>
+</tr>
+<tr>
+<td>大腿</td>
+<td style="text-align: right;">43.8%</td>
+<td style="text-align: right;">38.7%</td>
+</tr>
+<tr>
+<td>毛巾</td>
+<td style="text-align: right;">28.6%</td>
+<td style="text-align: right;">21.6%</td>
+</tr>
+</tbody>
+</table>
+<p>大腿上比桌面上准得多，作者的解释是腿的软组织让机身跟键位的关系更稳定，桌面则把机身顶在一个刚性、不可预测的支点上。毛巾只有 1 个会话（协议要求 3 个），它那行的测试用的是只在其余 11 个其他表面会话上训的模型，量的是跨表面迁移而不是同表面精度。</p>
+<h2>没有权限也能拿到按键时刻</h2>
+<p>上面所有数字都假设知道「什么时候按下了键」，评估时这个时刻来自键盘 ground truth。真实攻击者怎么拿？</p>
+<p>答案是 <code>HIDIdleTime</code>。它是 <code>IOHIDSystem</code> 的一个注册表值，每次按键就重置，任何进程可读。作者写了个 <code>kt-hidtime</code> helper，以约 40 万次每秒读它，再用 <code>CGEventSourceSecondsSinceLastEventType</code> 把触控板和鼠标事件剔掉。全程不碰 Input Monitoring 或 Accessibility 的 API，所以既不弹窗，也不在隐私面板里出现。</p>
+<p>在 317 次按键上跟键盘时间戳对比：召回 99.7%、精确率 99.7%，84% 落在键盘时间戳的 1 ms 内、95% 在 2.85 ms 内，最差 4.4 ms。</p>
+<p>有个反直觉的细节，作者在代码注释里专门记了一笔：这台机器上「松开键」几乎从不重置 <code>HIDIdleTime</code>，而且在「按下」那次重置的瞬间，<code>CGEventSourceSecondsSinceLastEventType</code> 还报告上一次松开为最近事件，于是按 argmin 分类会把这 3/4 的按下错标成 keyup。只数 keydown 类重置，召回只有 24%；把所有非 pointer 的重置都当按下，才是 99.7% / 99.7%。原论文 BRUTUS 摘要里说的「4 ms 防抖合并按下和松开」在物理上站不住（一次按压的按下和松开相隔几十 ms，4 ms 合并不了），所以这个实现改成「用 4 ms 防抖合并同一个按下沿的多条重复报告」。</p>
+<p>这里要老实说一句：用 <code>HIDIdleTime</code> 拿到的时间还没能端到端跑出 87.9% 那个数。作者把 <code>hid.csv</code> 的记录通道和 <code>scripts/hid_timing.py</code> 的评分都接进了 repo，游戏里也能用 <code>--hid-timing</code>，但完整口径的端到端测量他写的是「还没做」。</p>
+<h2>数据效率：攒多少分钟才够</h2>
+<p>攻击者需要「同一个人在同一台机器上」有标签的按键数据。要多少？看学习曲线（训练集比例 → balanced）：</p>
+<table>
+<thead>
+<tr>
+<th>训练量</th>
+<th style="text-align: right;">1600 键</th>
+<th style="text-align: right;">3200</th>
+<th style="text-align: right;">8001</th>
+<th style="text-align: right;">16003</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CNN</td>
+<td style="text-align: right;">10.8%</td>
+<td style="text-align: right;">13.7%</td>
+<td style="text-align: right;">18.1%</td>
+<td style="text-align: right;">20.2%</td>
+</tr>
+<tr>
+<td>nested</td>
+<td style="text-align: right;">13.0%</td>
+<td style="text-align: right;">16.5%</td>
+<td style="text-align: right;">21.8%</td>
+<td style="text-align: right;">25.5%</td>
+</tr>
+</tbody>
+</table>
+<p>规则是 50% 到 100% 增益低于 1.0 分算「曲线平了」。kNN 平了（+0.3），CNN（+2.1）和 nested（+3.7）都还没平，也就是说更多数据依然有用。另一个实验是「同样分钟数，多几个会话 vs 少几个」（1/2/4 个会话各取 1527 键），结果 1 个会话 7.7%、2 个 8.6%、4 个 8.3%，4 比 1 只多 0.5 分，在 ±1 分阈值内，不构成明确差异。所以不是「多录几次不同姿势更好」，总键数才是主变量。</p>
+<p>还有一个数据配比实验值得记：类别均衡的训练数据（每个字母出现频率拉平）跟自然的散文分布比，6 组组合里 5 组的差在 ±1 分阈值之内，看不出明确优势。均衡数据会改变模型先验，作者加了一列「按训练先验校正」的分数才做公平比较。</p>
+<h2>防御：检测有用，干扰基本没用</h2>
+<p>检测这边上面说过：<code>whoreads</code> 能在 0.5 秒轮询间隔内抓住一个刚打开传感器的 <code>kt-imu</code> 进程，能给出 pid，能 --notify。它顶不住走 event system 的读者和改名伪造。</p>
+<p>干扰这边有个 <code>keytremor shield</code>，思路是趁你打字时让触控板触觉马达嗡嗡叫，用噪声盖住振动。四种模式（noise / burst / decoy / sync），强度设了上限，马达最多占空 50%，<code>keytremor stop</code> 能杀。作者的原话：「我还没测过任何一种模式和会带着干扰一起重训的攻击者对抗，所以别指望它防身。」</p>
+<p>这段代码里有个值得一看的细节：<code>shield/bands.py</code> 的注释讲到，触觉马达频率远高于 IMU 的 800 Hz 采样率，会让马达音调混叠到很低的频段，所以「在哪个频段干扰」不是拍脑袋定的。它从 <code>results/phase0.json</code> 的 crosstalk 扫频实验里取 <code>overlap_bands</code>（按键和马达步进都高出底噪的频段）作为音池，找不到重叠就退回到响应最强的 3 个步进并标成 fallback，报告里不会把 fallback 当发现。</p>
+<h2>我的看法</h2>
+<p>这件事的份量不在于「又发现一个侧信道」，而在于它把威胁模型的三个环节都填满了：信号（800 Hz、无授权的 IMU）、时间（无权限的 <code>HIDIdleTime</code>，99.7% 召回）、语义（语言模型把 68% 的单键 top-1 变成 87.9% 的字符）。任何一环缺失，攻击都只是实验室玩具。</p>
+<p>作者自己的界限也划得很清楚：只有一个打字员、只有一台机器（MacBook Air M5 / macOS 26.6.2）、跨天性能没测、同一个模型能不能读别人的打字不知道。M1 到 M4 没测。macOS 27 有没有封这个口子没测。这些是「未知」，不是「做不到」。</p>
+<p>我更在意的是检测那一侧透露出来的东西：<code>IOUserClientCreator</code> 这个属性把每一个打开传感器的进程都挂在 <code>ioreg</code> 上，不需要 root 就能看。这意味着「无授权访问 IMU」在 macOS 上是可观测的，只是系统本身不报警。对普通用户来说，<code>keytremor whoreads</code> 这条命令现在就能跑；对写 macOS 安全基线的人来说，把 <code>AppleSPUHIDDevice</code> 下的 <code>IOUserClientCreator</code> 做周期采样，是一个成本极低的检测点。</p>
+<p>至于 shield，读作者的措辞就知道他自己都不信。一个会被重训绕过的干扰，跟一个能把攻击者暴露出来的检测，性价比差太远。我的做法会很朴素：不用装什么，先跑一次 <code>whoreads --watch</code>，看看日常有哪些进程在碰这两个传感器。这个数字本身就是答案。</p>
+<h2>⚠️ 网络安全免责声明</h2>
+<p>本文内容仅供技术研究与安全学习之用。文中描述的漏洞分析、攻击链拆解和代码示例均基于公开披露的安全研究，旨在帮助开发者理解攻击原理、提升安全意识和防御能力。</p>
+<p>请勿将本文所述技术用于任何未经授权的安全测试、渗透攻击或非法用途。任何因滥用本文信息而造成的法律后果，由使用者自行承担，与本文作者无关。</p>
+<p>如发现系统安全漏洞，请通过合法渠道向相关厂商或平台报告，共同维护网络安全生态。</p>
+<p>参考实现：https://github.com/ds-kimi/keytremor （MIT）
+原始论文：BRUTUS, <a href="https://arxiv.org/abs/2609.21569">arXiv:2609.21569</a></p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
