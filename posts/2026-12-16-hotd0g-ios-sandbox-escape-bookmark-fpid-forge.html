@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>一个漏掉的 if：hotd0g 用伪造的 FileProvider 标识符打穿 iOS 沙盒 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>一个漏掉的 if：hotd0g 用伪造的 FileProvider 标识符打穿 iOS 沙盒</h1>
+<time>2026-12-16</time>
+<ul>
+<li>漏洞分析</li>
+<li>移动安全</li>
+<li>iOS</li>
+<li>XPC</li>
+<li>沙盒</li>
+</ul>
+<hr />
+<blockquote>
+<p>hotd0g 是个 iOS 15.0 到 27.3(RC) 的沙盒逃逸，作者 lostfnm 在 12 月 11 日把它连 PoC 一起挂上 GitHub，现在 1596 star、331 fork。它不是内核洞，不碰硬件，也不需要任何 entitlement。全部内容就是一个 XPC 客户端加上一个一百来行的 bookmark 结构序列化器，把 <code>fp:</code> 标识符里的 provider 和 item 字段改掉，重新发给 <code>siriactionsd</code>，让系统亲手签发一张通往别的 App 容器的沙盒扩展令牌。</p>
+</blockquote>
+<p>这篇文章拆的是它的三条路：漏掉一次权限检查的那个方法、能改字节的 bookmark 重建器、以及把「能读」变成「能读所有 App 数据」的那次路径穿越。PoC 里 1302 行的 <code>Hotd0gShim.m</code> 全公开，每一段都能对着读。</p>
+<h2>入口：一个不该被调用的方法</h2>
+<p><code>siriactionsd</code> 这个进程跑在 <code>mobile</code> 用户下，带一堆沙盒例外，把自己挂成 mach service <code>com.apple.siri.VoiceShortcuts.xpc</code>。它导出的接口叫 <code>VCVoiceShortcutManagerXPCInterface</code>，七十来个方法。其中两个长得很像：</p>
+<div class="highlight"><pre><span></span><code><span class="c1">// 有这个检查：正常的那条</span>
+<span class="p">-</span> <span class="p">(</span><span class="kt">void</span><span class="p">)</span><span class="nf">resolveFilePath:</span><span class="p">(</span><span class="bp">NSString</span><span class="w"> </span><span class="o">*</span><span class="p">)</span><span class="nv">path</span>
+<span class="w">             </span><span class="nl">workflowID</span><span class="p">:(</span><span class="bp">NSString</span><span class="w"> </span><span class="o">*</span><span class="p">)</span><span class="nv">workflowID</span>
+<span class="w">             </span><span class="nl">completion</span><span class="p">:(</span><span class="kt">void</span><span class="w"> </span><span class="p">(</span><span class="o">^</span><span class="p">)(</span><span class="n">FPSandboxingURLWrapper</span><span class="w"> </span><span class="o">*</span><span class="p">,</span><span class="w"> </span><span class="bp">NSError</span><span class="w"> </span><span class="o">*</span><span class="p">))</span><span class="nv">completion</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="p">[</span><span class="nb">self</span><span class="p">.</span><span class="n">accessSpecifier</span><span class="w"> </span><span class="n">allowFileBookmarksAccess</span><span class="p">])</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">completion</span><span class="p">(</span><span class="nb">nil</span><span class="p">,</span><span class="w"> </span><span class="p">[</span><span class="bp">NSError</span><span class="w"> </span><span class="n">vc_voiceShortcutErrorWithCode</span><span class="o">:</span><span class="mi">1011</span><span class="w"> </span><span class="n">reason</span><span class="o">:</span><span class="s">@&quot;Access was denied&quot;</span><span class="p">]);</span>
+<span class="w">        </span><span class="k">return</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="p">...</span>
+<span class="p">}</span>
+
+<span class="c1">// 没有这个检查：能被任何人调</span>
+<span class="p">-</span> <span class="p">(</span><span class="kt">void</span><span class="p">)</span><span class="nf">resolveBookmarkData:</span><span class="p">(</span><span class="bp">NSData</span><span class="w"> </span><span class="o">*</span><span class="p">)</span><span class="nv">bookmarkData</span>
+<span class="w">                 </span><span class="nl">completion</span><span class="p">:(</span><span class="kt">void</span><span class="w"> </span><span class="p">(</span><span class="o">^</span><span class="p">)(</span><span class="n">FPSandboxingURLWrapper</span><span class="w"> </span><span class="o">*</span><span class="p">,</span><span class="w"> </span><span class="bp">NSError</span><span class="w"> </span><span class="o">*</span><span class="p">))</span><span class="nv">completion</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="bp">NSError</span><span class="w"> </span><span class="o">*</span><span class="n">error</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">nil</span><span class="p">;</span>
+<span class="w">    </span><span class="kt">BOOL</span><span class="w"> </span><span class="n">stale</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">NO</span><span class="p">;</span>
+<span class="w">    </span><span class="bp">NSURL</span><span class="w"> </span><span class="o">*</span><span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="bp">NSURL</span><span class="w"> </span><span class="n">URLByResolvingBookmarkData</span><span class="o">:</span><span class="n">bookmarkData</span>
+<span class="w">                                           </span><span class="nl">options</span><span class="p">:</span><span class="mi">0</span><span class="w"> </span><span class="n">relativeToURL</span><span class="o">:</span><span class="nb">nil</span>
+<span class="w">                             </span><span class="nl">bookmarkDataIsStale</span><span class="p">:</span><span class="o">&amp;</span><span class="n">stale</span><span class="w"> </span><span class="n">error</span><span class="o">:&amp;</span><span class="n">error</span><span class="p">];</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">url</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">completion</span><span class="p">(</span><span class="nb">nil</span><span class="p">,</span><span class="w"> </span><span class="n">error</span><span class="p">);</span><span class="w"> </span><span class="k">return</span><span class="p">;</span><span class="w"> </span><span class="p">}</span>
+<span class="w">    </span><span class="p">[</span><span class="n">url</span><span class="w"> </span><span class="n">startAccessingSecurityScopedResource</span><span class="p">];</span>
+<span class="w">    </span><span class="p">...</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>差异就两行：一个从 <code>WFDatabase</code> 里按 <code>workflowID</code> 查自己的 bookmark，另一个直接吃调用方给的 <code>NSData</code>。前者先问 <code>accessSpecifier.allowFileBookmarksAccess</code>，后者不问。作者的原话是「Apple just forgot to add the check LOL」。</p>
+<p>效果是任何进程（包括一个刚装上的空白 App）都能把一个自造的 bookmark 塞给这个 daemon，换回一个 <code>FPSandboxingURLWrapper</code>。这个 wrapper 的 <code>scope</code> 字段就是沙盒扩展令牌，<code>sandbox_extension_consume</code> 一吃，当前进程就拿到了访问那个路径的权利。PoC 里 <code>hd_grant</code> 的收尾就是这么干的：</p>
+<div class="highlight"><pre><span></span><code><span class="bp">NSMutableData</span><span class="w"> </span><span class="o">*</span><span class="n">z</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="n">scope</span><span class="w"> </span><span class="n">mutableCopy</span><span class="p">];</span>
+<span class="kt">char</span><span class="w"> </span><span class="n">nul</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span>
+<span class="p">[</span><span class="n">z</span><span class="w"> </span><span class="n">appendBytes</span><span class="o">:&amp;</span><span class="n">nul</span><span class="w"> </span><span class="n">length</span><span class="o">:</span><span class="mi">1</span><span class="p">];</span><span class="w">          </span><span class="c1">// tokenc 要 NUL 结尾</span>
+<span class="kt">int64_t</span><span class="w"> </span><span class="n">handle</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sandbox_extension_consume</span><span class="p">((</span><span class="k">const</span><span class="w"> </span><span class="kt">char</span><span class="w"> </span><span class="o">*</span><span class="p">)</span><span class="n">z</span><span class="p">.</span><span class="n">bytes</span><span class="p">);</span>
+</code></pre></div>
+
+<p>令牌文本里印着类型，<code>TokenClass()</code> 靠 <code>containsString:@"com.apple.app-sandbox.read-write"</code> 和 <code>...read"</code> 区分，先判 read-write 再判 read，因为后者是前者的前缀。能拿到 read-write，<code>access(W_OK)</code> 也就返回 0。</p>
+<h2>伪造：改一个字节都算</h2>
+<p>如果 bookmark 是不透明的、带 HMAC 的，这条路到此为止。这里就成了整篇最值得看的部分：<strong>那个 HMAC 是真的，但它只在标识符的第一个字段里，而系统根本不核它。</strong></p>
+<p>bookmark 是一张表（record table），TOC 用定长的 12 字节条目索引各条记录：</p>
+<div class="highlight"><pre><span></span><code>hdr      = BMRead32(bm, 12)          // 偏移 12 处读出 header 起点
+hdr + 0  = first TOC offset
+TOC 块:  +0 size · +4 magic 0xfffffffe · +8 tid · +12 next · +16 count
+条目:    +20 + i*12 → key(4) offset(4) pad(4)
+</code></pre></div>
+
+<p>要找的那个 key 是 <code>0x2070</code>，对应 FileProvider 的 item identifier，类型 <code>0x0101</code>，存的是一段 UTF-8 字符串：</p>
+<div class="highlight"><pre><span></span><code>fp:/&lt;base64 HMAC&gt;/&lt;provider&gt;/&lt;domain&gt;/&lt;item&gt;
+</code></pre></div>
+
+<p><code>&lt;blob&gt;</code> 就是 Apple 那个 per-app HMAC-SHA256（覆盖 provider/domain/item 三元组）。<code>&lt;provider&gt;</code> 指定由哪个 FileProvider 实现负责，<code>&lt;domain&gt;</code> 指定域 UUID，<code>&lt;item&gt;</code> 指定真正要解析的文件。作者在 README 里写了一句揶揄：<em>"This surely works as intended..."</em>，然后紧接着说「<code>siriactionsd</code> 解析的那个 blob 从头到尾没有校验」。</p>
+<p><code>RebuildWithKey()</code> 提供了完整的绕法。它没有用「就地替换」，因为替换改变了记录长度，靠前的偏移全得挪，所以重写整份 bookmark：遍历 TOC 链，把每个 record 重新 emit 到一块新的 body 里，顺便维护一张 <code>memo</code>（old offset → new offset）。数组型记录（<code>0x0601</code>）里存的是子记录的偏移，所以先递归 emit 子记录、拿回新偏移再写进去。最后把 <code>src.bytes[0..hdr]</code> 的中段原样拼上，改掉偏移 4 处的总长度，返回。</p>
+<p>关键的三个细节：</p>
+<ul>
+<li>原 <code>0x2070</code> 记录的字节整个被换掉，长度随新 identifier 变，<code>BMEmit</code> 里对 leaf 的路径特意不写 memo，理由是「同一条 string record 可能被共享，不能拿旧偏移作 memo 键」</li>
+<li>TOC 的 <code>size</code> 字段是 <code>20 + count*12 - 8</code>（N=1 时 24，N=256 时 3084），<code>hdr</code> 要从偏移 12 处读出来给后面所有偏移当基准，改乱了会直接落进 <code>bad header</code></li>
+<li><code>BMKeyOffset</code> 有个 <code>guard++ &lt; 8</code> 和 <code>count &gt; 256</code> 的上界，专门防着一份畸形 bookmark 把 daemon 拖进死循环。这是给对手写解析器的人的作业，写解析器的自己也得防</li>
+</ul>
+<h2>从「能读一个 iCloud 文件」到「能读所有 App 的容器」</h2>
+<p>第一条路只给了 <code>/private/var/mobile/Library</code> 之类少数几个路径：伪造的 blob 能过，但解析出来的 URL 仍然要经过沙盒评估。光这一步只算个思路，作者的野心是用第二层把它做成真战果。</p>
+<p>第二个 FileProvider 叫 <code>PhotosFileProvider</code>（identifier 是 <code>com.apple.mobileslideshow.PhotosFileProvider</code>）。它负责照片，自己有权访问 <code>/private/var/mobile/Media</code> 子树。触发它的相对路径穿越是把 <code>item</code> 换成带 <code>../</code> 的字符串：</p>
+<div class="highlight"><pre><span></span><code><span class="bp">NSString</span><span class="w"> </span><span class="o">*</span><span class="n">item</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">@&quot;../../../../../Media&quot;</span><span class="p">;</span>
+<span class="c1">// 或 Containers 分支</span>
+<span class="n">item</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s">@&quot;../../../../&quot;</span><span class="w"> </span><span class="n">stringByAppendingString</span><span class="o">:</span><span class="n">canonical</span><span class="p">];</span><span class="w">  </span><span class="c1">// 4 级</span>
+<span class="p">...</span>
+<span class="bp">NSString</span><span class="w"> </span><span class="o">*</span><span class="n">fpid</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="bp">NSString</span><span class="w"> </span><span class="n">stringWithFormat</span><span class="o">:</span><span class="s">@&quot;fp:/%@/%@/%@/%@&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">blob</span><span class="p">,</span><span class="w"> </span><span class="n">prov</span><span class="p">,</span><span class="w"> </span><span class="n">dom</span><span class="p">,</span><span class="w"> </span><span class="n">item</span><span class="p">];</span>
+<span class="bp">NSData</span><span class="w"> </span><span class="o">*</span><span class="n">forged</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">RebuildWithKey</span><span class="p">(</span><span class="n">carrier</span><span class="p">,</span><span class="w"> </span><span class="mh">0x2070</span><span class="p">,</span>
+<span class="w">                    </span><span class="p">[</span><span class="n">fpid</span><span class="w"> </span><span class="n">dataUsingEncoding</span><span class="o">:</span><span class="n">NSUTF8StringEncoding</span><span class="p">],</span><span class="w"> </span><span class="mh">0x0101</span><span class="p">,</span><span class="w"> </span><span class="nb">NO</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">err</span><span class="p">);</span>
+</code></pre></div>
+
+<blockquote>
+<p>一级不对就换：Media 要上 5 级（<code>../../../../../Media</code>），指向 Containers 只要 4 级。差值就是两个根在同一棵树里的深度差。</p>
+</blockquote>
+<p>穿越落在 Files 沙盒的土地上，daemon 于是用 PhotosFileProvider 的权限把 <code>../</code> 解析掉，然后把解析完的路径包进 wrapper 交回来。<code>hd_photos_grant</code> 里的验收很直白：把期望路径 <code>stat</code> 一遍，解析出来的 URL <code>stringByStandardizingPath</code> 之后字符串相等，并且 <code>open()</code> 的 <code>errno</code> 从「拒绝」变成 0，才算成立。</p>
+<div class="highlight"><pre><span></span><code>state=wrapper · urlMatches=YES · beforeOpenError=EPERM → afterOpenError=0
+</code></pre></div>
+
+<p>第三条路是 inode。<code>LocalStorage</code> provider 的 item 语法是 <code>fid=&lt;inode&gt;</code>，直接拿 inode 换路径：</p>
+<div class="highlight"><pre><span></span><code><span class="n">ProbeProviderDomain</span><span class="p">(</span><span class="s">@&quot;com.apple.FileProvider.LocalStorage&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">@&quot;&quot;</span><span class="p">,</span>
+<span class="w">                    </span><span class="p">[</span><span class="bp">NSString</span><span class="w"> </span><span class="n">stringWithFormat</span><span class="o">:</span><span class="s">@&quot;fid=%llu&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">ino</span><span class="p">]);</span>
+</code></pre></div>
+
+<p>这里补上了前两条路的盲区。有的路径沙盒连 <code>lstat</code> 都不让做，于是 <code>bookmarkDataWithOptions:</code> 会报 NSCocoaError 260 直接失败，而<strong>「无法 stat」就等于「无法按路径构造 bookmark」</strong>。<code>fid=</code> 绕开了这个前提。inode 从哪来？<code>fsgetpath(buf, len, &amp;fsid, inode)</code> 这个私有 syscall，PoC 里 <code>#define SYS_fsgetpath 557</code>，从 1 扫到 <code>maxInodes</code>（默认 1,200,000，时间预算 10 秒，均摊每 inode 8.3 µs）。扫出来的每个路径会分「我们能读的」和「隐藏的」两堆，<code>hd_list</code> 那种 <code>lstat</code> 失败的条目才计进 hidden 计数，这正是「沙盒挡住的路」的度量。没扫到的路径还能从 <code>/private/var/mobile</code> 往回退，用 <code>fid=</code> 从小到大挨个试（1 到 512）把深度锚点找出来，再逐级 <code>readdir</code> 往下走。</p>
+<h2>影响边界</h2>
+<p>README 的 TLDR 列了它最终能拿到什么：<code>/private/var/mobile/Containers</code>、<code>/private/var/mobile/Media</code>、<code>/private/var/mobile/Library</code> 三个根，以及它们下面所有 <code>mobile</code> 拥有的东西。三行括号里写着排除项：Keychain、TCC、live Health。</p>
+<p>排除项比包含项更说明问题。Keychain 那一条是硬件级的数据保护类（按进程隔离的 keychain access group），TCC 是用户授权数据库，Health 是另一套 entitlements 保护的库。也就是说这个洞把沙盒边界打穿了，但每一层的二次访问控制仍然按各自的规则挡人。沙盒逃逸的「逃逸」是一个边界，不是全部权限。</p>
+<p>扫描手段是真的在测：<code>hd_inode_sweep</code> 从 inode 1 数到 1,200,000，10 秒预算，用 <code>fsgetpath</code> 换出路径，再把每条按 <code>lstat</code> 成不成功分成两堆。<code>hidden</code> 那堆（<code>lstat</code> 失败但 <code>fsgetpath</code> 能给出路径）是这个洞真正的战利品，因为按路径根本走不到那些地方。这个分类不是为了好看，它直接回答了「沙盒到底挡住了几步」。PoC 的 <code>TraversalResolve</code> 还留了一个 <code>beforeFD</code>/<code>beforeError</code> 的前置对照，<code>afterOpenError</code> 才可信。</p>
+<h2>证据链：怎么证明不是自己骗自己</h2>
+<p>这类 PoC 水不水，看它有没有对照组。<code>hd_grant</code> 的做法是先 <code>hd_status(path)</code> 拿一份「前状态」，再解析，再拿一份「后状态」，然后比较：</p>
+<div class="highlight"><pre><span></span><code><span class="kt">BOOL</span><span class="w"> </span><span class="n">gainedRead</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="p">[</span><span class="n">before</span><span class="p">[</span><span class="s">@&quot;listable&quot;</span><span class="p">]</span><span class="w"> </span><span class="n">boolValue</span><span class="p">]</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="p">[</span><span class="n">after</span><span class="p">[</span><span class="s">@&quot;listable&quot;</span><span class="p">]</span><span class="w"> </span><span class="n">boolValue</span><span class="p">])</span><span class="w"> </span><span class="o">||</span>
+<span class="w">                  </span><span class="p">(</span><span class="o">!</span><span class="p">[</span><span class="n">before</span><span class="p">[</span><span class="s">@&quot;readable&quot;</span><span class="p">]</span><span class="w"> </span><span class="n">boolValue</span><span class="p">]</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="p">[</span><span class="n">after</span><span class="p">[</span><span class="s">@&quot;readable&quot;</span><span class="p">]</span><span class="w"> </span><span class="n">boolValue</span><span class="p">]);</span>
+<span class="n">L</span><span class="p">(</span><span class="s">@&quot;  &gt;&gt;&gt; %@&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">gainedRead</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="s">@&quot;NEW ACCESS (was denied before the grant)&quot;</span>
+<span class="w">                          </span><span class="o">:</span><span class="w"> </span><span class="s">@&quot;already accessible before the grant — not a new win&quot;</span><span class="p">);</span>
+</code></pre></div>
+
+<p>它把「本来就能读」的路径标记成 <em>not a new win</em>，不冒充战果。而且 <code>hd_status</code> 里的 <code>writable</code> 只调 <code>access(p, W_OK)</code>，不写一个字节，PoC 的 Swift UI 里有一句注释写着 <code>write capability proven, nothing written</code>，验证靠的就是 W_OK 的返回值和 token 的 class 字段。</p>
+<p>另外 <code>before</code> 里的 <code>errnoValue</code> 为 2（ENOENT）时，代码的输出是 <code>UNTESTED, not denied</code>。这条区分很讲究：errno 2 说明这个路径压根没被访问到，不能算「被拒绝」；只有能 stat 到、但 <code>open</code> 回 EPERM 才是真正的沙盒拦截。一整份 PoC 都在避免把「没跑」说成「打不通」。</p>
+<h2>时间线与他为什么急着放</h2>
+<p>README 末尾有一节 <code>Notes to Apple</code>，这块比技术部分更直接：</p>
+<ul>
+<li>2026-07-24 找到并上报</li>
+<li>五个月过去，报告动都没动过</li>
+<li>原本排的 2026 年秋季修复日期，「有一天就消失了」</li>
+<li>作者没有把利用共享给任何人，但至少另外两个人手里已经有一份</li>
+<li>如果没有别人先放出来，他还能拿赏金；只要被别人抢了，钱和署名都没了</li>
+</ul>
+<p>他想走正常路径，但对方不给时间表。于是选择在修之前公开。这一部分是立场，不涉及技术，但它解释了这个 PoC 为什么是「完整 1302 行、带 Swift UI 的可编译工程」，而不是一个 API 名字的暗示。作者赌上了独占性，所以材料必须给到别人能自己复现的程度。</p>
+<h2>我的看法</h2>
+<p><strong>这类洞的形状值得记住：<code>/System/Library/PrivateFrameworks</code> 里的私有 XPC 接口，方法签名接受 <code>NSData</code> 的那种，是最便宜的攻击面。</strong> 这里被判错的点落在「授权模型的一致性」上，跟内存安全无关：</p>
+<ol>
+<li><code>resolveBookmarkData:</code> 重造了既有的能力，却没带既有的检查。同接口里 <code>resolveFilePath:</code> 有那个 <code>if</code>，新方法没有。审计私有 XPC 接口时，把「同类操作的两个重载」并排 diff，往往比读内存安全代码更有效。</li>
+<li>HMAC 只保护了字段，没保护语义。blob 是一段有效的、从真 bookmark 里抽出来的合法性凭证，把它当作「免检通行证」搭上别人的 provider/item，就成了一张可以随便改的票。校验「签名对的」和校验「指向的东西没被动过」，是两件事。</li>
+<li>路径穿越的深度差是可以反推树结构的证据。Media 要 5 级、Containers 要 4 级，这个差值本身就说明 PhotosFileProvider 的视角朝上几层能看见什么。这种「穿透了几层」的数，比「success」一词有信息量。</li>
+</ol>
+<p>防守侧，如果不想跟进这个 CVE：iOS 上不该给任何 App 留「未受控的 <code>NSData</code> bookmark 解析」入口。沙盒逃逸的终点不一定是拿内核权限，只要有一个高权限 daemon 替你解析一次 bookmark，你就拿到了它的权限。</p>
+<h2>⚠️ 网络安全免责声明</h2>
+<p>本文内容仅供技术研究与安全学习之用。文中描述的漏洞分析、攻击链拆解和代码示例均基于公开披露的安全研究，旨在帮助开发者理解攻击原理、提升安全意识和防御能力。</p>
+<p>请勿将本文所述技术用于任何未经授权的安全测试、渗透攻击或非法用途。任何因滥用本文信息而造成的法律后果，由使用者自行承担，与本文作者无关。</p>
+<p>如发现系统安全漏洞，请通过合法渠道向相关厂商或平台报告，共同维护网络安全生态。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
