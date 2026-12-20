@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>拿 5 美元的 ESP32-S3 当 DECT 基站：把 Wi-Fi 射频拧到 1.9 GHz 的物理层账 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>拿 5 美元的 ESP32-S3 当 DECT 基站：把 Wi-Fi 射频拧到 1.9 GHz 的物理层账</h1>
+<time>2026-12-20</time>
+<ul>
+<li>ESP32</li>
+<li>软件定义无线电</li>
+<li>DECT</li>
+<li>嵌入式</li>
+<li>协议实现</li>
+</ul>
+<hr />
+<p>一块 5 美元的 ESP32-S3，不带 DECT 芯片，不接额外射频，把一台 Gigaset A415 无绳电话注册上去，能打能接、双向语音通。做这事的是 github.com/gianklug/esp-dect：作者用 Wi-Fi 射频前端当软件定义无线电，把载波拧到 1.9 GHz 的 DECT 频段，DECT 的 MAC/DLC/NWK 三层全在 ESP 的 C 代码里跑。</p>
+<p>这个项目的信息密度很高。README 里每一行都对应一个具体的硬件约束，我把 79 个源文件里的物理层翻了一遍，下面按「射频怎么凑出来的 / 时间怎么对齐 / 帧格式怎么造的 / 语音怎么过的」四层拆开算。</p>
+<h2>射频：先用 5/6 分频把 VCO 抬上去</h2>
+<p>DECT 在欧标是 1880–1900 MHz，十个载波，间隔 1728 kHz，第 0 个在 1897344 kHz（源码 <code>dect_carrier_khz()</code>）。问题在于 ESP32-S3 的 Wi-Fi 射频 PLL 压根够不到 1.9 GHz。</p>
+<p><code>esp_sdr.c</code> 里的注释写得很直白：</p>
+<div class="highlight"><pre><span></span><code><span class="cm">/* LO plan: the VCO does not reach below ~2130-2180 MHz, so below</span>
+<span class="cm"> * 2210 MHz the 5/6 divider is always better. */</span>
+<span class="cp">#define LO_DIVIDER_BELOW_MHZ 2210U</span>
+
+<span class="k">const</span><span class="w"> </span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">pll_khz</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">mhz</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="p">(</span><span class="n">divided</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="mi">1200U</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="mi">1000U</span><span class="p">);</span>
+</code></pre></div>
+
+<p>低于 2210 MHz 的频点走 5/6 分频：要出 1897.344 MHz 的载波，VCO 实际锁在 2276.8 MHz，再除以 6 乘 5 落回 1.9 GHz。这样 VCO 刚好落在它能跑的高频段。算下来十个欧标载波对应的 VCO 都在 2258–2314 MHz，全部高于门槛，所以这条路径对 DECT 全频段成立。</p>
+<p>代价是分频器把锁相误差也按 5/6 缩了一遍。<code>esp_sdr_tuned()</code> 里那行 <code>lo_residual_hz = divided ? pll_err_hz * 5 / 6 : pll_err_hz;</code> 记的就是这个。这个细节不影响能不能工作，它决定的是你报给用户表的频率误差有多大。</p>
+<h2>时间：DECT 的节拍和 ESP 的采样率不对齐</h2>
+<p>DECT 的帧结构是 10 ms 一帧、24 个 slot。源码 <code>dect_phy.h</code> 里三个常量把预算钉死了：</p>
+<div class="highlight"><pre><span></span><code><span class="cp">#define DECT_BITRATE      1152000.0   </span><span class="cm">/* 1.152 Mbit/s */</span>
+<span class="cp">#define DECT_FRAME_US     10000</span>
+<span class="cp">#define DECT_SLOTS        24</span>
+<span class="cp">#define DECT_SLOT_BITS    480         </span><span class="cm">/* 含保护间隔 */</span>
+</code></pre></div>
+
+<p>有个问题：416.67 µs 的 slot 乘 1.152 Mbit/s，正好 480 个比特。所以一个 slot 装的是一个整数位宽的包，但真正能用的时间比这短，因为包里只有 420 位。一个 P32 基本包长这样：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>位宽</th>
+<th>时间 @ 1.152 Mbit/s</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>S-field（同步字）</td>
+<td>32</td>
+<td>27.8 µs</td>
+</tr>
+<tr>
+<td>A-field</td>
+<td>64</td>
+<td>55.6 µs</td>
+</tr>
+<tr>
+<td>B-field</td>
+<td>320</td>
+<td>277.8 µs</td>
+</tr>
+<tr>
+<td>X-field（CRC）</td>
+<td>4</td>
+<td>3.5 µs</td>
+</tr>
+<tr>
+<td><strong>合计</strong></td>
+<td><strong>420</strong></td>
+<td><strong>364.6 µs</strong></td>
+</tr>
+</tbody>
+</table>
+<p>剩下 52.1 µs 就是保护间隔。这个余量只有 12.5%，收发两端的时钟差一旦超了，包就砸到下一个 slot 上。</p>
+<p>发射端要在精确的 CPU 周期上开火。<code>esp_sdr_tx.c</code> 的 <code>staged_fire()</code> 里，等电压到 t 之后两个寄存器写之间的间隔就是要命的地方：</p>
+<div class="highlight"><pre><span></span><code><span class="k">static</span><span class="w"> </span><span class="n">ALWAYS_INLINE</span><span class="w"> </span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">staged_fire</span><span class="p">(</span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">t</span><span class="p">,</span><span class="w"> </span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">ctrl</span><span class="p">,</span><span class="w"> </span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">go</span><span class="p">)</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">fired</span><span class="p">;</span>
+<span class="w">    </span><span class="n">sdr_wait_cycle</span><span class="p">(</span><span class="n">t</span><span class="p">);</span>
+<span class="w">    </span><span class="n">REG_WRITE</span><span class="p">(</span><span class="n">DAC_TRIG_REG</span><span class="p">,</span><span class="w"> </span><span class="n">go</span><span class="p">);</span><span class="w">      </span><span class="cm">/* 开火 */</span>
+<span class="w">    </span><span class="n">fired</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sdr_cycles32</span><span class="p">();</span><span class="w">            </span><span class="cm">/* 读周期计数，拿实际发射时刻 */</span>
+<span class="w">    </span><span class="n">REG_WRITE</span><span class="p">(</span><span class="n">DAC_TRIG_REG</span><span class="p">,</span><span class="w"> </span><span class="n">ctrl</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">fired</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>普通代码做不到这个精度，因为中断一挂进来，几十个周期就没了。发射用的是三个 64 KB 的 DAC bank 轮转，每个 bank 最多 16380 个采样点。40 MS/s 下每个采样要 34.72 个点才凑够一个比特，算下来一个 bank 装 409.5 µs。</p>
+<p>这里是全文最实在的一笔账：420 个比特的 P32 包在 40 MS/s 采样率下要 14583 个采样点，正好塞进一个 16380 点的 bank。但一个 slot 的全部 480 比特要 16667 点，超了一个 bank 的容量。所以代码用三个 bank（<code>fire_frame_exact()</code> 里 <code>counts[3]</code>），中间还要留出「接缝」。</p>
+<p>接缝是 84 个 CPU 周期，<code>esp_sdr_tx.h</code> 注释写的是「14 samples at 40 MS/s」。按 80 MHz 主频算，84 周期 = 1.05 µs = 42 个采样。这两个数字对不上，要么是注释写的是某个别的速率（比如 80 MS/s 下 21 点），要么是我算差了。作者自己留了 <code>ESP_SDR_SEAM_CYCLES</code> 一个常量在 header 里，改起来只动一个数。</p>
+<div class="highlight"><pre><span></span><code><span class="cp">#define ESP_SDR_SEAM_CYCLES   84U </span><span class="cm">/* 14 samples at 40 MS/s: the hole</span>
+<span class="cm">                                     the stack punctures */</span>
+</code></pre></div>
+
+<p>这个 84 周期的空闲窗口是 DAC 在两个 bank 之间交接时，CPU 抢进去写下一个 bank 留下的空档。它必须有，因为 ESP 的 CPU 没法在两个 bank 之间零跳空地填数据。把 uint32 当 i16 打包成 IQ 的 <code>cs_pack</code> 表也是在预计算里做掉的，每个采样直接查表写进 DAC bank。</p>
+<h2>时钟：13000 ppb 是怎么来的</h2>
+<p>DECT 手机只认「时钟对得上」的基站。README 里说「a DECT handset only locks to a base whose clock is within a few ppm」，而 ESP32-S3 自己的晶振误差可能比这大。</p>
+<p>我算了一下：1 kHz 的偏频在 1.9 GHz 上等于 526 ppb，所以 3 ppm 的容差大约对应 5.7 kHz 的频偏。测试那块板子用的校正值是 <code>+13000</code> ppb，也就是 13 ppm，大约是 24.7 kHz。这个数不算小，但对一块没做过频率校准的 Wi-Fi 晶振来说很正常。</p>
+<p>这个补偿是在软件里做的，<code>esp_sdr_pll_khz()</code> 把想要的频率按 ppb 折回去：</p>
+<div class="highlight"><pre><span></span><code><span class="kt">int64_t</span><span class="w"> </span><span class="n">num</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">want</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">esp_sdr_corr_ppb</span><span class="p">;</span>
+<span class="kt">int64_t</span><span class="w"> </span><span class="n">den</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">1000000000L</span><span class="n">L</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">esp_sdr_corr_ppb</span><span class="p">;</span>
+<span class="kt">int64_t</span><span class="w"> </span><span class="n">exact</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">want</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="p">(</span><span class="n">num</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="p">(</span><span class="n">num</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="o">-</span><span class="n">den</span><span class="o">/</span><span class="mi">2</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="n">den</span><span class="o">/</span><span class="mi">2</span><span class="p">))</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="n">den</span><span class="p">;</span>
+</code></pre></div>
+
+<p>三种找这个值的办法，README 按可靠性排了序：拿一台附近的 DECT 基站量（纯收，用 <code>esp_cmd.py scan xtal</code>）；用 SDR 看自己发的 beacon 的 cfo 列（1.9 GHz 上 1 kHz 约 530 ppb）；或者盲试，-30000 到 30000 之间每次跨 5000 ppb。最后一个要试十二次，每次都得手工看手机有没有认上基站。</p>
+<h2>帧格式：白化序列靠反推，因为标准里只有图</h2>
+<p><code>dect_mac.c</code> 里有一张 8 行的白化表 <code>scr[8][40]</code>，每行 40 个字节。生成逻辑是这样的：</p>
+<div class="highlight"><pre><span></span><code><span class="cm">/* 5-stage LFSR, Q3 = Q4 = 1, Q2..Q0 = f; output Q4;</span>
+<span class="cm"> * output inverted in alternate 31-bit periods, starting inverted. */</span>
+<span class="k">static</span><span class="w"> </span><span class="kt">uint8_t</span><span class="w"> </span><span class="n">scr</span><span class="p">[</span><span class="mi">8</span><span class="p">][</span><span class="mi">40</span><span class="p">];</span>
+</code></pre></div>
+
+<p>40 个字节对应 B-field 的 320 比特。这里有个很好玩的细节：代码里那段 <code>scr_init()</code> 挂着四组候选反馈抽头（Q4^Q1、Q4^Q2、Q4^Q3、Q4^Q0），然后拿 ETSI 标准附录 E 的表 E.1 对结果：</p>
+<div class="highlight"><pre><span></span><code><span class="k">static</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="kt">char</span><span class="w"> </span><span class="o">*</span><span class="k">const</span><span class="w"> </span><span class="n">col</span><span class="p">[</span><span class="mi">8</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="s">&quot;0011101111001101&quot;</span><span class="p">,</span><span class="w"> </span><span class="p">...};</span>
+<span class="k">static</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="kt">char</span><span class="w"> </span><span class="o">*</span><span class="k">const</span><span class="w"> </span><span class="n">tail</span><span class="p">[</span><span class="mi">8</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="s">&quot;00111&quot;</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;10011&quot;</span><span class="p">,</span><span class="w"> </span><span class="p">...};</span>
+</code></pre></div>
+
+<p>对得上就留，对不上就换下一组。作者在注释里写了原因：「The feedback taps are only in a figure, so they are chosen at first use to match annex E」——标准里抽头是画在一张图上，文字没说清，所以程序在第一次运行时把四种可能都试一遍，用标准里给的样例反推正确的那组。</p>
+<p>匹配条件还带了一个 <code>b317..319</code> 尾部的 5 个比特。这个尾部校验来自 GMSK 调制器那边：如果 32 个比特一帧的尾部只对得上前 16 位，就会得过且过地把错的抽头留下来。这是把标准当 oracle 来用，比手抄一张抽头图可靠。如果四种抽头都试完没匹配，<code>scr_init()</code> 会把表清零，自检函数 <code>dect_scramble_selftest()</code> 会报出来，而不是静默用错的表。</p>
+<p>CRC 也值得说一句。<code>dect_xcrc()</code> 里那 84 个抽出来的位：</p>
+<div class="highlight"><pre><span></span><code><span class="k">static</span><span class="w"> </span><span class="kt">unsigned</span><span class="w"> </span><span class="nf">xtest_bit</span><span class="p">(</span><span class="kt">unsigned</span><span class="w"> </span><span class="n">i</span><span class="p">)</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="mi">80</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">48u</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="p">(</span><span class="mi">1u</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="mi">16u</span><span class="p">)</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">240u</span><span class="p">;</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>80 个数据位的抽样索引不是连续的，加了 48 的偏移量，每隔 16 位跳一次的间隔。这是 P32 包的 X-CRC 定义。如果不看源码，从标准文本里手推这些公式很容易错位。</p>
+<h2>语音：G.726 和 40 字节的 USB 帧</h2>
+<p>DECT 的 B-field 在后向链路里带的是 G.726 32 kbit/s 的话音。10 ms 一帧，8 kHz 采样率下就是 80 个 4 位码字，打包成 40 个字节。<code>hlink.h</code> 里这个数字叫 <code>HL_AUDIO 40</code>。</p>
+<p>主机的桥程序收到这 40 个字节后，一句「first codeword in time in the high nibble, MSB first」就定了字节序。芯片那边每过一帧（10 ms）在 USB 上吐一个音频帧，同时收一个回去。这就形成了一个 100 Hz 的节拍。如果桥上不来数据，芯片会摆到 10 秒后停。</p>
+<p>USB 那头的帧格式是 <code>A5 5A type len payload[len]</code> 的二进制帧，混在控制台的文本日志里：音频、呼叫事件、命令这三种各自一个 type。把二进制帧夹在文本流里，好处是调试时直接 <code>cat</code> 串口就能看到日志，代价是程序得写个状态机把 A5 5A 挑出来。作者用 <code>type</code> 字节区分，<code>'U'</code> 是芯片发上来的 G.726，<code>'D'</code> 是回下去的话音。</p>
+<h2>RX 那边是 2.88 ms 一枪</h2>
+<p>接收端不像发射端那样逐比特算，它是「开一枪，捕一段」。</p>
+<div class="highlight"><pre><span></span><code><span class="cp">#define RX_FIRST   18   </span><span class="cm">/* 更低的 PP slot 会在解码完之前就到话 */</span>
+<span class="cp">#define RX_LAST    21   </span><span class="cm">/* 一个 span 听完，&lt;= 2.88 ms */</span>
+</code></pre></div>
+
+<p>注释里那句很关键：一个 span 最多 2.88 ms，因为 16 MS/s 采样下 2.88 ms 是 46080 个采样点，正好填进一个 64 KB 的 dump bank。也就是说它一次性收四个 slot（16–21），然后离线在 PC 端找同步字。</p>
+<p><code>dect_rx.c</code> 里的 <code>sync_corr()</code> 是拿 32 位的 S-field 做相关，然后 <code>popcount32(p-&gt;sync ^ DECT_SYNC_FP) &lt;= popcount32(p-&gt;sync ^ DECT_SYNC_PP)</code> 来判定这包是基站（FP）发的还是手机（PP）发的。这两个同步字是：</p>
+<div class="highlight"><pre><span></span><code><span class="n">FP</span><span class="o">:</span><span class="w"> </span><span class="mi">10101010101010101110100110001010</span><span class="w">   </span><span class="o">(</span><span class="mi">0</span><span class="n">xAAAAE98A</span><span class="o">)</span>
+<span class="n">PP</span><span class="o">:</span><span class="w"> </span><span class="mi">01010101010101010001011001110101</span><span class="w">   </span><span class="o">(</span><span class="mh">0x55551675</span><span class="o">)</span>
+</code></pre></div>
+
+<p>前面是 16 位的 1010 交替前导（用来做 CFO 估计：交替位零均值，可以量频偏），后面 16 位是包的标识。判定哪边发的用汉明距离，不做精确比较，说明作者预期会有软判决的错误。</p>
+<p>找到峰值后还有亚采样插值：用 ±1 两点的相关值做抛物线插值 <code>0.5 * (cm - cp) / den</code>，把 t0 精修到比采样点还细的尺度。<code>slice()</code> 再用这个 t0 加算出来的 <code>spb</code>（每比特的采样点数）去取每一比特的中心点。</p>
+<h2>认证：按标准附录 K 的样例逐字节校验</h2>
+<p><code>dect_auth.c</code> 实现了 DECT 标准认证算法 DSAA 和 A11/A12/A21/A22 四个过程，代码注释里写「checked against the EN 300 175-7 annex K example」。</p>
+<p>算法结构挺清楚：一个 8 字节的 S 盒（256 个值的置换）、6 轮（扩散密钥、替换、扩散）的 <code>core()</code>，还有两层双核调用 <code>two_cores()</code>。扩散函数 <code>diffuse()</code> 有三档距离（4/2/1）分别在轮次里轮换。整个算法在 <code>dect_dsaa()</code> 里先把 16 字节密钥反转、8 字节随机数反转，然后调两次双核。</p>
+<p>一个有趣的实现细节是 <code>two_cores()</code>：</p>
+<div class="highlight"><pre><span></span><code><span class="cm">/* One two-core step: x keyed by k, then k keyed by the result; k ends as the result. */</span>
+<span class="k">static</span><span class="w"> </span><span class="kt">void</span><span class="w"> </span><span class="nf">two_cores</span><span class="p">(</span><span class="kt">uint8_t</span><span class="w"> </span><span class="n">x</span><span class="p">[</span><span class="mi">8</span><span class="p">],</span><span class="w"> </span><span class="kt">uint8_t</span><span class="w"> </span><span class="n">k</span><span class="p">[</span><span class="mi">8</span><span class="p">],</span><span class="w"> </span><span class="kt">unsigned</span><span class="w"> </span><span class="n">s1</span><span class="p">,</span><span class="w"> </span><span class="kt">unsigned</span><span class="w"> </span><span class="n">d1</span><span class="p">,</span><span class="w"> </span><span class="kt">unsigned</span><span class="w"> </span><span class="n">s2</span><span class="p">,</span><span class="w"> </span><span class="kt">unsigned</span><span class="w"> </span><span class="n">d2</span><span class="p">)</span>
+<span class="p">{</span>
+<span class="w">    </span><span class="kt">uint8_t</span><span class="w"> </span><span class="n">t</span><span class="p">[</span><span class="mi">8</span><span class="p">];</span>
+<span class="w">    </span><span class="n">memcpy</span><span class="p">(</span><span class="n">t</span><span class="p">,</span><span class="w"> </span><span class="n">x</span><span class="p">,</span><span class="w"> </span><span class="mi">8</span><span class="p">);</span>
+<span class="w">    </span><span class="n">core</span><span class="p">(</span><span class="n">t</span><span class="p">,</span><span class="w"> </span><span class="n">k</span><span class="p">,</span><span class="w"> </span><span class="n">s1</span><span class="p">,</span><span class="w"> </span><span class="n">d1</span><span class="p">);</span>
+<span class="w">    </span><span class="n">core</span><span class="p">(</span><span class="n">k</span><span class="p">,</span><span class="w"> </span><span class="n">x</span><span class="p">,</span><span class="w"> </span><span class="n">s2</span><span class="p">,</span><span class="w"> </span><span class="n">d2</span><span class="p">);</span>
+<span class="w">    </span><span class="n">memcpy</span><span class="p">(</span><span class="n">k</span><span class="p">,</span><span class="w"> </span><span class="n">x</span><span class="p">,</span><span class="w"> </span><span class="mi">8</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>两个 core 调用的对象交叉：先用 k 加密 x，再用结果加密 k。最后 k 变成结果。这种「互相加密」的结构是为了把密钥和明文绑在一起，防止单边被猜。</p>
+<p>测试文件 <code>host/test_phy.c</code> 里对认证整个流程做了逐字节比对，用的就是标准附录 K 的样例：PIN 9124、RFPI 0x0123456780、RAND_F <code>{0xd0, 0x1f, 0xf9, 0xe2, ...}</code>，验算出的 RES3 期望是 <code>0x96 0x1b 0x3a 0x9f</code>，DCK 的头尾字节是 <code>0x85</code> 和 <code>0x37</code>。这些值抄自标准附录本身，不靠记忆。代码要跟这些固定输出对上才算过。</p>
+<h2>几个我特别在意的实现细节</h2>
+<p>TX 增益梯子是 18 档，跨度 196 dB。<code>esp_sdr_tx.c</code> 里那张表：</p>
+<div class="highlight"><pre><span></span><code><span class="k">static</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="k">struct</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="kt">uint8_t</span><span class="w"> </span><span class="n">gain</span><span class="p">;</span><span class="w"> </span><span class="kt">uint16_t</span><span class="w"> </span><span class="n">bb</span><span class="p">;</span><span class="w"> </span><span class="kt">int16_t</span><span class="w"> </span><span class="n">power</span><span class="p">;</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="n">tx_ladder</span><span class="p">[]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="p">{</span><span class="mi">127</span><span class="p">,</span><span class="w"> </span><span class="mh">0x0a0</span><span class="p">,</span><span class="w"> </span><span class="mi">48</span><span class="p">},</span><span class="w">  </span><span class="p">{</span><span class="mi">127</span><span class="p">,</span><span class="w"> </span><span class="mh">0x020</span><span class="p">,</span><span class="w"> </span><span class="mi">40</span><span class="p">},</span><span class="w">  </span><span class="p">{</span><span class="mi">127</span><span class="p">,</span><span class="w"> </span><span class="mh">0x100</span><span class="p">,</span><span class="w"> </span><span class="mi">32</span><span class="p">},</span><span class="w">  </span><span class="p">...</span>
+<span class="w">    </span><span class="p">{</span><span class="mi">0</span><span class="p">,</span><span class="w">   </span><span class="mh">0x000</span><span class="p">,</span><span class="w"> </span><span class="mi">-148</span><span class="p">},</span>
+<span class="p">};</span>
+</code></pre></div>
+
+<p>最弱一档（-148）到最强（+48）差 196 dB。<code>--gain 8</code> 默认是最弱档往上数第 8 个，对应 <code>{87, 0, -16}</code>。这个字段叫 power 但单位是 dBm 吗？看数值 48 到 -148 的跨度更像 0.25 dB 步进。不管单位是什么，它要说明的是：这块板子能档位很细地压发射功率，作者反复强调「用最低档、短距离」，因为 Wi-Fi 射频调到 1.9 GHz 之后「is not characterised for spurious emissions there」。这条合规顾虑是他在 README 的 regulatory note 里单列的一节。</p>
+<p>强制增益会自己丢。<code>esp_sdr_rx.c</code> 里有一句很实在的注释：「A forced gain is occasionally lost (after some thousand transmissions; the AGC then raises the noise floor by up to 30 dB)」。所以代码每 20 ms 重新 force 一次（<code>GAIN_REFRESH_MS 20</code>）。这种「硬件偶尔有自己的想法」的坑，只有跑过几千次才会遇到。</p>
+<p>X-field 重复一遍是为了检测滑动碰撞。<code>dect_packet_build()</code> 里把 X-field 再复制一次进 Z-field：</p>
+<div class="highlight"><pre><span></span><code><span class="cm">/* Z-field: the X-field again. PTs compare the two to detect sliding</span>
+<span class="cm"> * collisions, and treat a mismatch as a bad bearer. */</span>
+</code></pre></div>
+
+<p>手机收到后比 X 和 Z，不一致就认为撞包了，把这条承载切走。这跟 CSMA 单次碰撞检测是一个思路。</p>
+<p>DECT 的 A-field 里有个 TA 字段，8 种类型。<code>ta_name[8] = {"Ct0","Ct1","NtCL","Nt","Qt","Esc","Mt","Pt"}</code>。不同 TA 对应不同的包含义：Qt 是 static system info，Nt 是 RFPI 广播，Mt 是基本连接控制。这个字段决定了后面读包的方式。代码用 <code>switch (h.ta)</code> 走不同的分支。</p>
+<h2>一个开发者的视角</h2>
+<p>这项目值得读的地方在每一个软硬件交界处留下的可核对数字，不在「ESP32 跑了 DECT」这个标题。5/6 分频、409.5 µs 的 bank 上限、84 个周期的接缝、52 µs 的保护间隔、13000 ppb 的晶振补偿，这些是拿下电池供电的嵌入式射频时，每一层都要付的账。</p>
+<p>几个可以立刻照抄的做法：</p>
+<p>第一，硬件约束写成 <code>#define</code> 加注释，别散在代码里。<code>LO_DIVIDER_BELOW_MHZ 2210U</code> 这种，比论文里写「频率太低要分频」有用一百倍。改的时候只动一个数。</p>
+<p>第二，标准里给不出精确公式的地方，用标准自己的样例当 oracle。白化序列的抽头是图，作者就把四种候选都跑一遍，用附录 E 的 16 位样例选。比试图从图上抄下来可靠。</p>
+<p>第三，测试要签死到字节。<code>test_phy.c</code> 里那些期望值（RES3 = 96 1b 3a 9f）是从标准附录拿的，跑一遍就能发现哪里错了。没这种固定关，算法写错了也不知道。</p>
+<p>第四，报错要报在哪。<code>scr_init()</code> 匹配不到时会把表清零让 <code>dect_scramble_selftest()</code> 去发现，而不是静默用最后一组。硬件相关的行为要可观测。</p>
+<p>第五，有合规边界的东西单独一节写清楚，不藏在代码注释里。这个项目的 regulatory note 就是独立的一节，讲明「not type-approved」「may not be legal where you are」，比含糊其辞负责。</p>
+<p>最后说一句实话：这套东西现在只在一台 M5Stamp S3 加一台 Gigaset A415 上跑通，作者自己说「at the lowest TX gain, the range was 5 to 10 m」，多手机、通话记录、电话簿都还是 ❌。README 里那张状态表一半是 ✅ 一半是 🧪/❌，把做到了什么、没做到什么摆得明明白白。比只报喜不报忧的项目靠谱。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
