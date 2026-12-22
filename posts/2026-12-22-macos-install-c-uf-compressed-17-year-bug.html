@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>macOS 一个 17 年的 install -C bug：把透明压缩的文件变成 0 字节 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>macOS 一个 17 年的 install -C bug：把透明压缩的文件变成 0 字节</h1>
+<time>2026-12-22</time>
+<ul>
+<li>macOS</li>
+<li>文件系统</li>
+<li>透明压缩</li>
+<li>逆向分析</li>
+<li>根因分析</li>
+</ul>
+<hr />
+<p><code>install -C</code> 的设计承诺很朴素：目标文件如果和源文件一模一样，就什么都不做，连 mtime 都不碰。所以 CI 脚本里写 <code>install -C patched.pem /etc/ssl/cert.pem</code> 看着是安全的，重复跑也无害。</p>
+<p>但 macOS 上不是。如果目标是 HFS 透明压缩过的文件（<code>UF_COMPRESSED</code>），而源文件是未压缩的普通文件，<code>install -C</code> 会把源的 flags 抄到目标上，把 <code>compressed</code> 这一位抹掉。逻辑内容没变，文件却立刻变成 0 字节：数据还在，只是没人认得它了。17 年前引入的这个 bug，在 macOS 14.8.7 上我今天仍然一条命令复现出来。</p>
+<p>下面从 decmpfs 的存储布局一路拆到 <code>install(1)</code> 里那个 <code>fchflags</code> 调用。</p>
+<h2>复现：三行命令让 128KB 归零</h2>
+<p>先建一个 128KB 的普通文件，再用 <code>tar --hfsCompression</code> 转成透明压缩版（这是在 macOS 上拿到压缩文件最省事的办法）：</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># 128KB of &#39;x&#39;，未压缩</span>
+python3<span class="w"> </span>-c<span class="w"> </span><span class="s2">&quot;open(&#39;/tmp/uncompressed&#39;,&#39;wb&#39;).write(b&#39;x\n&#39;*65536)&quot;</span>
+
+<span class="c1"># 用 tar 的 --hfsCompression 造出一个透明压缩版</span>
+<span class="nb">cd</span><span class="w"> </span>/tmp<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>tar<span class="w"> </span>-cf<span class="w"> </span>-<span class="w"> </span>uncompressed<span class="w"> </span><span class="p">|</span><span class="w"> </span>tar<span class="w"> </span>--hfsCompression<span class="w"> </span>-s<span class="w"> </span><span class="s1">&#39;/uncompressed/compressed/&#39;</span><span class="w"> </span>-xf<span class="w"> </span>-
+</code></pre></div>
+
+<p>两个文件 <code>cmp</code> 相等，<code>stat</code> 的尺寸也一样，只是占用的块数不同：</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span>cmp<span class="w"> </span>uncompressed<span class="w"> </span>compressed<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="nb">echo</span><span class="w"> </span>identical
+identical
+$<span class="w"> </span>stat<span class="w"> </span>-f<span class="w"> </span><span class="s2">&quot;uncompressed: %z bytes, %b blocks&quot;</span><span class="w"> </span>uncompressed
+uncompressed:<span class="w"> </span><span class="m">131072</span><span class="w"> </span>bytes,<span class="w"> </span><span class="m">256</span><span class="w"> </span>blocks
+$<span class="w"> </span>stat<span class="w"> </span>-f<span class="w"> </span><span class="s2">&quot;compressed: %z bytes, %b blocks&quot;</span><span class="w"> </span>compressed
+compressed:<span class="w"> </span><span class="m">131072</span><span class="w"> </span>bytes,<span class="w"> </span><span class="m">8</span><span class="w"> </span>blocks
+</code></pre></div>
+
+<p>256 块压到 8 块，这就是透明压缩的全部收益。现在敲下本条命令：</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span>install<span class="w"> </span>-C<span class="w"> </span>uncompressed<span class="w"> </span>compressed
+$<span class="w"> </span>stat<span class="w"> </span>-f<span class="w"> </span><span class="s2">&quot;%z bytes, %b blocks&quot;</span><span class="w"> </span>compressed
+<span class="m">0</span><span class="w"> </span>bytes,<span class="w"> </span><span class="m">8</span><span class="w"> </span>blocks
+</code></pre></div>
+
+<p>内容没变、文件是同一个、按 man page 应该是 no-op，结果 <code>compressed</code> 从 131072 字节变成 0 字节。8 个块还挂着，说明数据根本没被删，只是读不出来了。<code>ls -lO</code> 一秒确认：</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span>ls<span class="w"> </span>-lO<span class="w"> </span>compressed
+-rw-r--r--<span class="w">  </span><span class="m">1</span><span class="w"> </span>har<span class="w">  </span>wheel<span class="w">  </span>-<span class="w">  </span><span class="m">0</span><span class="w"> </span>Dec<span class="w"> </span><span class="m">22</span><span class="w"> </span><span class="m">21</span>:02<span class="w"> </span>compressed
+</code></pre></div>
+
+<p><code>compressed</code> 那一位不见了。而 <code>ls -l@</code> 显示两个 xattr 都还在，<code>com.apple.decmpfs</code> 是 16 字节的头，<code>com.apple.ResourceFork</code> 里是 504 字节的压缩块。也就是说，128KB 的原始数据被压缩成 504 字节存进 xattr，文件本体只剩一个空的数据叉，要靠 flags 里的那一位告诉 XNU「去 xattr 里读」。位一掉，数据成了孤儿。</p>
+<p>还有个反直觉的副作用：第二次 <code>install -C</code> 会把它「修好」。因为此时两个文件不再 <code>cmp</code> 相等（一边 0 字节，一边 128KB），<code>install</code> 走完整拷贝路径，把内容写回去，同时 flags 也清了。所以这个 bug 不是幂等的：跑一次坏一次，跑两次好一次，第三次又坏。</p>
+<p>我自己把这四步的量都记下来了（macOS 14.8.7，Darwin 23.6.0）：</p>
+<table>
+<thead>
+<tr>
+<th>步骤</th>
+<th><code>stat -f '%z bytes %b blocks'</code></th>
+<th><code>ls -lO</code> 的 flags</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>tar --hfsCompression</code> 之后</td>
+<td>131072 字节 / 8 块</td>
+<td><code>compressed</code></td>
+</tr>
+<tr>
+<td>第一次 <code>install -C</code></td>
+<td>0 字节 / 8 块</td>
+<td><code>-</code>（flag 被清）</td>
+</tr>
+<tr>
+<td>第二次 <code>install -C</code></td>
+<td>131072 字节 / 256 块</td>
+<td><code>-</code></td>
+</tr>
+<tr>
+<td>之后再 <code>chflags compressed</code></td>
+<td>131072 字节 / 8 块</td>
+<td><code>compressed</code></td>
+</tr>
+</tbody>
+</table>
+<p>第二、三行合起来看，是最容易骗人的地方：字节数看着是「恢复了」，但块数从 8 变回 256，说明数据已经不是压缩态了，被完整写了一份。此时 <code>com.apple.decmpfs</code> 和 <code>com.apple.ResourceFork</code> 两个 xattr 还在（作者怀疑这是原始压缩数据的泄漏，没人回收），于是一个 128KB 的文件同时挂着两份数据，新版在数据叉，旧版是 xattr 里的残留。</p>
+<h2>前提：macOS 的双份信任库之痛</h2>
+<p>这是怎么踩到的？踩坑的是跑 CI 的人，不是写 <code>install</code> 的人。</p>
+<p>背景是 eMudhra 中级 CA 被攻破那事：要完全止血，得同时更新系统根程序和各处内嵌的 CA bundle。Windows 走 CTL 在线更新，Linux 走 <code>ca-certificates</code> 包，两边都好办。macOS 有两套信任库：Trust Store 走 Apple 根程序和在线更新，而 <code>/etc/ssl/cert.pem</code> 这个 OpenBSD 血统的 bundle 只随整版系统更新，所以 Apple 已经吊销了那批中级 CA，命令行用户空间的 bundle 还旧了一个多月。</p>
+<p>作者（Astral 的 uv 团队）写了个 “deMudhra” 的 action 来止血：用 awk 从 bundle 里删掉那几个根证书的 PEM，然后 <code>install -C -m 0644 -o root -g wheel</code> 写回 <code>/etc/ssl/cert.pem</code>。用的就是 <code>-C</code>，加上 <code>-m/-o/-g</code> 这几个「值相同就不该动」的参数。这套动作跑了几周一直没事，直到 GitHub 的 macOS 镜像升到 26.7.3，Apple 自己往 <code>/etc/ssl/cert.pem</code> 里也补了同样的补丁——两边内容一模一样，<code>install -C</code> 理应一个字节都不动。</p>
+<p>结果就是开头那个 git 报错：</p>
+<div class="highlight"><pre><span></span><code><span class="nv">error</span><span class="w"> </span><span class="nv">setting</span><span class="w"> </span><span class="nv">certificate</span><span class="w"> </span><span class="nv">verify</span><span class="w"> </span><span class="nv">locations</span>:<span class="w"> </span><span class="nv">CAfile</span>:<span class="w"> </span><span class="o">/</span><span class="nv">etc</span><span class="o">/</span><span class="nv">ssl</span><span class="o">/</span><span class="nv">cert</span>.<span class="nv">pem</span>
+<span class="nv">The</span><span class="w"> </span><span class="nv">process</span><span class="w"> </span><span class="s1">&#39;/opt/homebrew/bin/git&#39;</span><span class="w"> </span><span class="nv">failed</span><span class="w"> </span><span class="nv">with</span><span class="w"> </span><span class="k">exit</span><span class="w"> </span><span class="nv">code</span><span class="w"> </span><span class="mi">128</span>
+</code></pre></div>
+
+<p>链条是 Homebrew 的 git → macOS 版 libcurl → macOS 版 LibreSSL → <code>/etc/ssl/cert.pem</code>。curl 的源码里，这个报错来自 <code>X509_STORE_load_locations</code> 失败，而失败的前提只有两个：文件打不开，或者内容格式不对。文件在、可读，内容 <code>cmp</code> 也证明和源一样，那条路是通的。那 curl 为什么说它打不开？</p>
+<h2>根因：install(1) 里那行 fchflags</h2>
+<p>翻 install 的源码，<code>install(...)</code> 函数末尾是这段（几乎不依赖 <code>compare(...)</code> 的结果就执行）：</p>
+<div class="highlight"><pre><span></span><code><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">dounpriv</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="o">!</span><span class="n">devnull</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="p">(</span><span class="n">flags</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">SETFLAGS</span><span class="w"> </span><span class="o">||</span>
+<span class="w">    </span><span class="p">(</span><span class="n">from_sb</span><span class="p">.</span><span class="n">st_flags</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="o">~</span><span class="n">UF_NODUMP</span><span class="p">)</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="n">to_sb</span><span class="p">.</span><span class="n">st_flags</span><span class="p">)</span><span class="w"> </span><span class="o">&amp;&amp;</span>
+<span class="w">    </span><span class="n">fchflags</span><span class="p">(</span><span class="n">to_fd</span><span class="p">,</span>
+<span class="w">        </span><span class="n">flags</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="n">SETFLAGS</span><span class="w"> </span><span class="o">?</span><span class="w"> </span><span class="n">fset</span><span class="w"> </span><span class="o">:</span><span class="w"> </span><span class="n">from_sb</span><span class="p">.</span><span class="n">st_flags</span><span class="w"> </span><span class="o">&amp;</span><span class="w"> </span><span class="o">~</span><span class="n">UF_NODUMP</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+</code></pre></div>
+
+<p>读法：只要「源的 flags」和「目标的 flags」不完全一样，就无条件把源 flags 设到目标上，哪怕前面刚判定过两个文件内容相等。这一步在 <code>install -C</code> 的所有流程里都跑，不是只在拷贝时跑。而目标只有它自己带着 <code>UF_COMPRESSED</code>，源是普通文件没有这一位，于是「不一样」成立，<code>fchflags</code> 被调用，目标那一位被清掉。</p>
+<p>设计上 <code>install -C</code> 想做的「不动元数据」只覆盖了 mode/owner/group 和 mtime，BSD 的 file flags 这一维被漏掉了。man page 里那句“If the target's file flags and mode need not to be changed, the target's inode change time is also unchanged”里，“file flags”指的就是 BSD flags，不是权限位，这个措辞是唯一的线索。</p>
+<h2>怎么定位到：版本相关性是唯一的线索</h2>
+<p>真正的破案起点是失败的时间分布：不是所有 macOS CI 都挂，挂的那批都是 <code>macos-26-arm64 20261207.0551.1</code> 这个镜像版本。这个版本唯一的大变化，是 macOS 升到 26.7.3，Apple 第一次往 <code>/etc/ssl/cert.pem</code> 里灌了自家的补丁。</p>
+<p>这就很邪门：确认过 Apple 的补丁和 deMudhra 的补丁是逐字节相同的，所以 <code>install -C</code> 在道理上应该是彻底的 no-op。一个 no-op 怎么能弄出故障？作者的思路是回 man page：那里说 <code>-C</code> 在内容相同时不改 mtime，而「file flags 和 mode 不需要改的话，inode change time 也不变」这一句给了提示——<code>file flags</code> 是 BSD flags，不是 mode。于是 <code>ls -lO</code> 一看，<code>compressed</code> 赫然在列。</p>
+<p>这条定位路径值得抄下来：先找「哪一类节点挂了」，再找它和别的节点的唯一区别，剩下的线索就在 man page 里那句你最可能略过的话。中间两个「不可能」的判断（文件存在且可读、内容合法）其实都建立在「这是普通文件」的隐含假设上，而压缩文件的语义恰好推翻了这个假设。</p>
+<h2>为什么是 17 年：两个时间点交叉</h2>
+<ul>
+<li><code>install(1)</code> 进 macOS 是 10.1（2001 年），当时那个 <code>fchflags</code> 调用几乎跟现在一样。所以「前提」存在了至少 25 年。</li>
+<li><code>UF_COMPRESSED</code> 和 HFS 透明压缩是 10.6（2009 年）才加的。install 没跟着改。</li>
+</ul>
+<p>所以严格说，这个 bug 是 17 年（2009 起算）。这是个典型的「新特性撞上老代码」：压缩位是个新的状态，老的 flags 搬运代码不知道它的语义，顺手就给清了。</p>
+<p>我也在本机（macOS 14.8.7，Darwin 23.6.0）上试了：同样复现。所以 26.x 那批只是让 Apple 自己提供的 bundle 也进了压缩状态，让这个 bug 在 CI 里更容易撞到，bug 本身早就在 macOS 里躺着。</p>
+<h2>decmpfs 的存储布局（想自己查的话）</h2>
+<p>HFS 压缩（名叫 HFS，其实 HFS+ 和 APFS 都支持）是这么存的：</p>
+<ul>
+<li>压缩过的文件带 <code>UF_COMPRESSED</code>，<code>ls -lO</code> 显示 <code>compressed</code>。</li>
+<li>它有一个空的数据叉，压缩数据要么塞进 <code>com.apple.decmpfs</code> xattr（小文件），要么塞进 <code>com.apple.ResourceFork</code>（大文件，本例 504 字节）。</li>
+<li><code>com.apple.decmpfs</code> 的头是 16 字节：4 字节 magic <code>fpmc</code>、4 字节压缩类型、8 字节原始大小。</li>
+</ul>
+<p><code>xattr(1)</code> 默认把这两个 xattr 藏起来。要读得用 <code>listxattr</code>/<code>getxattr</code> 的 <code>XATTR_SHOWCOMPRESSION</code> 标志（0x0020）。我用 ctypes 写了个 20 行的 dump，在本机跑出来的头是：</p>
+<div class="highlight"><pre><span></span><code><span class="n">Magic</span><span class="o">:</span><span class="w"> </span><span class="n">b</span><span class="s1">&#39;fpmc&#39;</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="n">Compression</span><span class="w"> </span><span class="n">Type</span><span class="o">:</span><span class="w"> </span><span class="mi">4</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="n">Uncompressed</span><span class="w"> </span><span class="n">Size</span><span class="o">:</span><span class="w"> </span><span class="mi">131072</span><span class="w"> </span><span class="n">bytes</span>
+<span class="n">Type</span><span class="w"> </span><span class="mi">4</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">LZVN</span><span class="w"> </span><span class="o">(</span><span class="n">decmpfs</span><span class="w"> </span><span class="n">wrapper</span><span class="o">),</span><span class="w"> </span><span class="mi">131072</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">128</span><span class="n">KB</span><span class="w"> </span><span class="err">原始大小</span>
+</code></pre></div>
+
+<p>头部 16 字节的布局（<code>&lt;4sIQ</code>，小端）：</p>
+<table>
+<thead>
+<tr>
+<th>偏移</th>
+<th>长度</th>
+<th>字段</th>
+<th>本例的值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0x00</td>
+<td>4</td>
+<td>magic</td>
+<td><code>fpmc</code>（decmpfs 的标识）</td>
+</tr>
+<tr>
+<td>0x04</td>
+<td>4</td>
+<td>压缩类型</td>
+<td>4 = LZVN</td>
+</tr>
+<tr>
+<td>0x08</td>
+<td>8</td>
+<td>原始大小</td>
+<td>131072</td>
+</tr>
+</tbody>
+</table>
+<p>类型 4 是 decmpfs 的 LZVN 变种；作者在他那篇里读到的类型是 8。私有的类型编号说明这套东西连公开 API 都没有，XNU 的 <code>bsd/sys/decmpfs.h</code> 里明说压缩类型藏在 AppleFSCompression。</p>
+<p>另有个小把戏能直接看到压缩原名：<code>/tmp/o1/..namedfork/rsrc</code> 是老的 namedfork 名字，<code>file</code> 和 <code>wc -c</code> 都能用它读到原始压缩块，本例 504 字节。这 504 字节就是你那 128KB 的全部。</p>
+<h2>修法：两个层次，和一个不建议</h2>
+<p>应用层修：别在内容相同时调 <code>install -C</code>，先用 <code>cmp</code> 比一下：</p>
+<div class="highlight"><pre><span></span><code>bundle_changed<span class="o">()</span><span class="w"> </span><span class="o">{</span>
+<span class="w">  </span><span class="nb">local</span><span class="w"> </span><span class="nv">status</span><span class="o">=</span><span class="m">0</span>
+<span class="w">  </span>cmp<span class="w"> </span>-s<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$tmp</span><span class="s2">&quot;</span><span class="w"> </span><span class="s2">&quot;</span><span class="nv">$1</span><span class="s2">&quot;</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="nv">status</span><span class="o">=</span><span class="nv">$?</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="o">((</span><span class="w"> </span>status<span class="w"> </span>&gt;<span class="w"> </span><span class="m">1</span><span class="w"> </span><span class="o">))</span><span class="p">;</span><span class="w"> </span><span class="k">then</span>
+<span class="w">    </span><span class="nb">echo</span><span class="w"> </span><span class="s2">&quot;Could not compare: </span><span class="nv">$1</span><span class="s2">&quot;</span><span class="w"> </span>&gt;<span class="p">&amp;</span><span class="m">2</span>
+<span class="w">    </span><span class="nb">exit</span><span class="w"> </span><span class="s2">&quot;</span><span class="nv">$status</span><span class="s2">&quot;</span>
+<span class="w">  </span><span class="k">fi</span>
+<span class="w">  </span><span class="o">((</span><span class="w"> </span><span class="nv">status</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="m">1</span><span class="w"> </span><span class="o">))</span>
+<span class="o">}</span>
+
+<span class="k">if</span><span class="w"> </span>bundle_changed<span class="w"> </span>/etc/ssl/cert.pem<span class="p">;</span><span class="w"> </span><span class="k">then</span>
+<span class="w">  </span>sudo<span class="w"> </span>install<span class="w"> </span>-m<span class="w"> </span><span class="m">0644</span><span class="w"> </span>-o<span class="w"> </span>root<span class="w"> </span>-g<span class="w"> </span>wheel<span class="w"> </span><span class="s2">&quot;</span><span class="nv">$tmp</span><span class="s2">&quot;</span><span class="w"> </span>/etc/ssl/cert.pem
+<span class="k">fi</span>
+</code></pre></div>
+
+<p>系统层修（系统级方案）：<code>chflags compressed</code> 能把这 17 年的 flag 加回去。我在本机试过，把被 <code>install -C</code> 清掉位的文件重新设一次：</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span>chflags<span class="w"> </span>compressed<span class="w"> </span>/tmp/o1
+$<span class="w"> </span>stat<span class="w"> </span>-f<span class="w"> </span><span class="s2">&quot;%z bytes, %b blocks&quot;</span><span class="w"> </span>/tmp/o1
+<span class="m">131072</span><span class="w"> </span>bytes,<span class="w"> </span><span class="m">8</span><span class="w"> </span>blocks
+$<span class="w"> </span>head<span class="w"> </span>-c<span class="w"> </span><span class="m">10</span><span class="w"> </span>/tmp/o1
+x
+x
+x
+</code></pre></div>
+
+<p>131072 字节回来了，能读了。但这个 flag 在 <code>chflags(1)</code> 的文档里根本没有列出，是个未公开的契约。所以作者说他们没用这条，宁愿在应用层用 <code>cmp</code> 绕开。</p>
+<p>顺便验了一个 XNU 的护栏：拿一个普通未压缩文件 <code>chflags compressed</code>，命令返回 0，但 <code>ls -lO</code> 没有任何变化，文件也没坏。XNU 会拒绝给「没有对应 xattr 的文件」置这个位。这也正是上面写「系统层修」要谨慎的原因：没文档、行为看内核版本、一旦 Apple 哪天改了实现（或者去掉了 flag），文件就落在一个谁也说不清的状态。</p>
+<p>我倾向的解法是：<code>install -C</code> 在 <code>fchflags</code> 前检查目标的 <code>UF_COMPRESSED</code>，有就不覆盖；或者，清 <code>UF_COMPRESSED</code> 的时候让 XNU 立即把压缩数据解压写回数据叉，而不是放着变成孤儿。后者更彻底，一处修住所有「清 flag 就以为数据还在」的调用者，但要在内核里动压缩路径，冲击面大了。</p>
+<h2>我的做法</h2>
+<p>这类「老代码遇上新状态位」的 bug，值得记三条给做 CI 和打包的人：</p>
+<ol>
+<li><code>install -C</code> 不是 no-op 的保证。签名里带 <code>-m/-o/-g/-f</code> 时它有元数据写入路径，只有纯 <code>-C</code> 才是字面意义的字典序比较。想真正不动文件，先 <code>cmp -s</code> 再决定要不要 <code>install</code>。</li>
+<li>文件系统压缩在 macOS 上只是「大体」透明。依赖文件大小、读出的字节数做判断的脚本（<code>test -s</code>、<code>wc -c</code>、<code>os.path.getsize</code>），在压缩文件被清掉 <code>UF_COMPRESSED</code> 之后会静悄悄地拿到 0。拿不准就 <code>ls -lO</code> 看一眼有没有 <code>compressed</code>。</li>
+<li>排查时先别信 API 报错。curl 说「文件读不了」，但其实文件在、可读、内容也对。真正的问题是 XNU 顺着位的指引读到了一个已被抹掉的状态。<code>stat</code> 的 blocks 还在（8 块）而字节数为 0，这个不匹配就是最强的信号。</li>
+</ol>
+<p>17 年前引入的那个 <code>fchflags</code> 调用，今天在 macOS 14.8.7 上仍然能一条命令把 128KB 文件归零。这种跨代的 bug 不靠 fuzzer 撞出来，靠的是有人真正去看 <code>ls -lO</code> 里那个不显眼的 <code>compressed</code>。</p>
+<p>参考：yossarian.net 的《A 17 year old macOS bug》（2026-12-20）。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
