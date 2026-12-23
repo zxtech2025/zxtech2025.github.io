@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MicroQuickJS 说只需 10kB 内存：我把引擎编出来，量了它没说出口的那部分 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>MicroQuickJS 说只需 10kB 内存：我把引擎编出来，量了它没说出口的那部分</h1>
+<time>2026-12-23</time>
+<ul>
+<li>嵌入式</li>
+<li>JavaScript</li>
+<li>虚拟机</li>
+<li>垃圾回收</li>
+<li>源码分析</li>
+</ul>
+<hr />
+<p>Fabrice Bellard 和 Charlie Gordon 在 2025 年 12 月 22 日放出 MicroQuickJS（mquickjs），一个给嵌入式系统用的 JavaScript 引擎，README 第一句就是"编译和运行一个 JS 程序只需要 10kB 内存，整个引擎约 100kB ROM（ARM Thumb-2，含 C 库），速度与 QuickJS 相当"。仓库第二天就上了 HN 首页，1500 分。</p>
+<p>这句话里最值得追问的是 10kB。我把它在这台 x86_64 机器上编出来，跑了 <code>--memory-limit</code> 和 <code>-d</code>（打印堆统计），发现 10kB 这个数字是真的，但它成立的前提比 README 说的要苛刻得多。更有意思的是三条我一直以为理所当然的假设被它推翻了：值栈不是分配的、栈深是编译期算出来的、内存上限给太低不会报错而是直接段错误。</p>
+<h2>先把环境跑起来</h2>
+<p>源码 34 个文件，<code>make</code> 一条命令，clang 16 下零警告过。整个引擎是一个 575KB 的 <code>mquickjs.c</code>，加上自己的 dtoa、libm、cutils，没有一个外部依赖，连 <code>malloc</code>、<code>free</code>、<code>printf</code> 都不用，内存必须由宿主按字节喂进来：</p>
+<div class="highlight"><pre><span></span><code><span class="kt">uint8_t</span><span class="w"> </span><span class="n">mem_buf</span><span class="p">[</span><span class="mi">8192</span><span class="p">];</span>
+<span class="n">ctx</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">JS_NewContext</span><span class="p">(</span><span class="n">mem_buf</span><span class="p">,</span><span class="w"> </span><span class="k">sizeof</span><span class="p">(</span><span class="n">mem_buf</span><span class="p">),</span><span class="w"> </span><span class="o">&amp;</span><span class="n">js_stdlib</span><span class="p">);</span>
+</code></pre></div>
+
+<p><code>JS_NewContext</code> 不申请任何系统内存，<code>JS_FreeContext</code> 只是跑用户对象的 finalizer，因为"引擎没有分配系统内存，没有什么要还的"。这句话改变了我对嵌入式引擎的预期：常规做法是给引擎一个 allocator 回调，这里直接给你一块 buffer，剩下的都在里面倒腾。</p>
+<h2>10kB 是怎么被吃掉的</h2>
+<p><code>mqjs -d</code> 打的是每类内存块的统计。空脚本（<code>-e 'print(1)'</code>）的结果是：</p>
+<table>
+<thead>
+<tr>
+<th>类别</th>
+<th>数量</th>
+<th>平均</th>
+<th>合计</th>
+<th>占比</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>value_array</td>
+<td>11</td>
+<td>344</td>
+<td>3784</td>
+<td>59%</td>
+</tr>
+<tr>
+<td>object</td>
+<td>60</td>
+<td>28</td>
+<td>1672</td>
+<td>26%</td>
+</tr>
+<tr>
+<td>varref</td>
+<td>44</td>
+<td>16</td>
+<td>704</td>
+<td>11%</td>
+</tr>
+<tr>
+<td>byte_array</td>
+<td>7</td>
+<td>17</td>
+<td>120</td>
+<td>2%</td>
+</tr>
+<tr>
+<td>func_bytecode</td>
+<td>1</td>
+<td>80</td>
+<td>80</td>
+<td>1%</td>
+</tr>
+<tr>
+<td>string</td>
+<td>2</td>
+<td>20</td>
+<td>40</td>
+<td>1%</td>
+</tr>
+<tr>
+<td><strong>heap size</strong></td>
+<td></td>
+<td></td>
+<td><strong>6440</strong></td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>什么都没干，堆已经用了 6432~6440 字节。也就是说 10kB（10240 字节）里，标准库的固定开销占 62.8%，留给用户代码的只有 3808 字节。README 那句"10kB 内存"没有说谎，但它是"引擎初始化之后还剩 3.7kB"。</p>
+<p>顺手量一下这个下限到底卡在哪：把 <code>JSContext</code> 的 <code>sizeof</code> 从 <code>mquickjs.c</code> 里导出来是 248 字节，加上 33 个类的原型表 <code>2 × 33 × 8 = 528</code> 字节，固定的地基是 776 字节。剩下的 5.6kB 是标准库在堆里实打实创建出来的对象。所以 10kB 的账可以拆得很清楚：776 字节结构 + 5656 字节 stdlib 对象 = 6432。</p>
+<h2>内存上限给太低，是段错误，不是错误</h2>
+<p>这是我这轮实测里最有用的一个发现。用 <code>--memory-limit</code> 逐档往下压，同一个 <code>print(1)</code> 的失败形态是三种完全不同的东西：</p>
+<table>
+<thead>
+<tr>
+<th>上限</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3000 / 3500</td>
+<td><strong>Segmentation fault</strong>（rc=139）</td>
+</tr>
+<tr>
+<td>4000 / 5000</td>
+<td><code>SyntaxError: stack overflow</code></td>
+</tr>
+<tr>
+<td>5500</td>
+<td><code>SyntaxError: not enough memory</code></td>
+</tr>
+<tr>
+<td>6000 及以上</td>
+<td>正常输出</td>
+</tr>
+</tbody>
+</table>
+<p><code>JS_NewContext2</code> 里只有一句 <code>assert(mem_size &gt;= 1024)</code>，而 <code>-Os</code> 编译不会定义 <code>NDEBUG</code>，所以 1024 以下的 assert 是生效的。真正的下限不在这里，而在 <code>stdlib_init_class</code>：标准库初始化要往 <code>class_proto</code> 数组里写 33 个类，从 lldb 里看崩在 <code>p-&gt;props = class_def-&gt;props</code> 这一行，地址 <code>0x1e</code>。<code>heap_base</code> 已经越过 <code>stack_top</code> 了，第一次写就结束了。</p>
+<p>3900 是分水岭。<code>assert</code> 放行的下限是 1024，真实可用下限是 3900，中间这 2876 字节就是段错误的空间。这是"嵌入式引擎由宿主保证内存预算"的代价：引擎没法在 <code>assert</code> 里知道你的标准库有多大，<code>class_count</code> 是编译进来的，它只能把这部分责任推给你。换句话说，10kB 不是一个引擎自己守得住的承诺，是调用方要自己算的账。</p>
+<h2>值栈在堆的顶端，和堆对向生长</h2>
+<p><code>JS_PrintMemoryUsage</code> 最后打印 <code>heap size=%u/%u stack_size=%u</code>，我一开始以为 <code>stack_size</code> 是值栈的总大小，结果它在空脚本和 mandelbrot 里都是 0。翻源码才发现它算的是 <code>stack_top - sp</code>，也就是<strong>当前已用</strong>的栈深，不是一个分配量。</p>
+<p>原因在 <code>JS_NewContext2</code> 的初始化里：</p>
+<div class="highlight"><pre><span></span><code><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">heap_base</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="kt">void</span><span class="w"> </span><span class="o">*</span><span class="p">)(</span><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">class_proto</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">class_count</span><span class="p">);</span>
+<span class="n">ctx</span><span class="o">-&gt;</span><span class="n">heap_free</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">heap_base</span><span class="p">;</span><span class="w">      </span><span class="c1">// 堆从下往上长</span>
+<span class="n">ctx</span><span class="o">-&gt;</span><span class="n">stack_top</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="n">mem_start</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">mem_size</span><span class="p">;</span>
+<span class="n">ctx</span><span class="o">-&gt;</span><span class="n">sp</span><span class="w">         </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="n">JSValue</span><span class="w"> </span><span class="o">*</span><span class="p">)</span><span class="n">ctx</span><span class="o">-&gt;</span><span class="n">stack_top</span><span class="p">;</span><span class="w">   </span><span class="c1">// 栈从上往下长</span>
+</code></pre></div>
+
+<p>堆向上增长，值栈从 buffer 的顶端向下增长，两者在同一个 buffer 里相向而行。没有"栈分配"，没有预留水位，只有一个检查：<code>js_malloc</code> 在每次分配前调 <code>check_free_mem(ctx, ctx-&gt;stack_bottom, size)</code>，堆顶和栈底之间必须还留着 512 字节（<code>JS_MIN_FREE_SIZE</code>），不够就返回 NULL。这两个数字解释了前面那个错误阶梯：<code>stack overflow</code> 和 <code>not enough memory</code> 是同一个检查的两种表述，前者在字节码解析期，后者在分配期。</p>
+<p>对宿主来说这意味着值栈没有下限：你给多少内存，值栈就吃多少。<code>JS_MAX_FUNC_STACK_SIZE</code> 是 65535 个 slot，64 位下就是 512KB。这个上限只有在内存充足时才够得着，10kB 的 buffer 里最多放 1280 个 slot。</p>
+<h2>栈深不是运行时算的，是编译期图搜索</h2>
+<p>这是整个引擎里设计最漂亮的一段。<code>compute_stack_size()</code> 对一个函数的字节码做数据流遍历：从 pc 0 出发，用一个和字节码等长的 <code>explore_tab</code> 记每个位置见过的最大栈深，遇到 <code>OP_if_true</code>/<code>OP_if_false</code> 就往两个分支都推一次，遇到 <code>OP_goto</code> 直接跳目标，超出一个位置的历史最大值才更新。循环到最后，函数需要的最大值栈深度就写进 <code>b-&gt;stack_size</code>（<code>uint16_t</code>）。</p>
+<p>它的好处是"字节码天生知道自己要多少栈"，不需要运行时判断"我这帧要分配多大"。代价是字节码多了一个字段，以及一条谁都不会喜欢的规则：<code>stack_len &gt; JS_MAX_FUNC_STACK_SIZE</code> 时直接抛 <code>SyntaxError: stack overflow (pc=%d)</code>，连运行都不给你运行。</p>
+<p>我顺手试了 <code>JS_MAX_CALL_RECURSE = 8</code> 这个宏。它看起来像"JS 递归最多 8 层"，但写了 5000 层递归照样跑过，1000 层、2000 层、5000 层都正常返回。原因是这个计数器只在 <code>JS_Call</code> 的入口自增，而纯 JS 的内部调用走的是同一个 VM 循环、不递归 C 栈，只有 C→JS→C→JS 那种嵌套才累加。对宿主作者来说这是一个提醒：你从 C 回调里调 JS，JS 又回调你，8 次就到头了。</p>
+<h2>严格模式：省内存靠的是砍语法</h2>
+<p>README 说它只支持 ES5 的一个子集，并且"永远处在更严格模式"。我实测了几条：</p>
+<ul>
+<li><code>a = []; a[10] = 2</code> → <code>TypeError: invalid array subscript</code>。数组不能有洞，越界写就是错。真需要稀疏结构得用普通对象。</li>
+<li><code>[1,,3]</code> → 语法错误。</li>
+<li><code>new Number(1)</code> → <code>TypeError</code>。没有值装箱，因为"从来不需要"。</li>
+<li><code>eval('1+2')</code> → <code>SyntaxError: direct eval is not supported. Use (1,eval) instead for indirect</code>。直接在编译期拒绝，连 try/catch 都拦不住。</li>
+<li>两个同名的 <code>catch</code> 变量 → <code>SyntaxError: catch variable already exists</code>。这条我踩了三次，因为 README 说"<code>catch</code> 关键字关联的变量是普通变量"，普通变量在同作用域不能重名。</li>
+</ul>
+<p><code>Date</code> 更极端。原型上只有一个 <code>valueOf</code>，构造函数只有 <code>now</code>，而且这两个都实现都在宿主的 <code>mqjs.c</code> 里而不是引擎里：</p>
+<div class="highlight"><pre><span></span><code><span class="k">static</span><span class="w"> </span><span class="k">const</span><span class="w"> </span><span class="n">JSPropDef</span><span class="w"> </span><span class="n">js_date_proto</span><span class="p">[]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">JS_CFUNC_DEF</span><span class="p">(</span><span class="s">&quot;valueOf&quot;</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="n">js_date_valueOf</span><span class="p">),</span>
+<span class="w">    </span><span class="n">JS_PROP_END</span><span class="p">,</span>
+<span class="p">};</span>
+</code></pre></div>
+
+<p><code>new Date()</code> 能用，返回的是个时间戳；<code>new Date(0)</code> 也行，但 <code>new Date(0).toISOString()</code> 是 <code>TypeError not a function</code>，整个 Date 原型的可用成员就 <code>valueOf</code> 一个。源码里 <code>js_date_constructor</code> 的 <code>val</code> 参数只走无参分支，带参数直接抛 <code>unsupported Date() parameter</code>。</p>
+<p>这种砍法是一种取舍：标准库越薄，ROM 越小，堆里创建的对象越少，10kB 才有意义。整个 stdlib 的暴露面我数了一下，<code>mqjs_stdlib.c</code> 里 137 个函数/属性定义、33 个类，而一个真正标准的 JS 引擎是几千个。RegExp 原型只有 5 个成员，<code>lastIndex</code>/<code>source</code>/<code>flags</code>/<code>exec</code>/<code>test</code>。</p>
+<h2>它没有 JIT，但不是慢的那种慢</h2>
+<p><code>grep -c "jit\|JIT" mquickjs.c</code> 是 0。纯字节码解释器，134 个操作码。我写了个三段小基准：</p>
+<table>
+<thead>
+<tr>
+<th>操作</th>
+<th>耗时</th>
+<th>单次</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>整数加 3e6 次</td>
+<td>155ms</td>
+<td>~52ns</td>
+</tr>
+<tr>
+<td>对象属性写 1e6 次</td>
+<td>32ms</td>
+<td>~32ns</td>
+</tr>
+<tr>
+<td>数组写 1e6 次</td>
+<td>42ms</td>
+<td>~42ns</td>
+</tr>
+</tbody>
+</table>
+<p>这个速度在解释器里是正常的。对比同机 Node 会快一个数量级，但要意识到它跑的是 10kB 的内存预算，那块 RAM 本身可能就是几百纳秒一次的。读 README"速度与 QuickJS 相当"这句话时要注意口径：QuickJS 自己也是解释器，没有 JIT，所以这对比是转译层对转译层，不是跟 V8 比。</p>
+<p>编译成本值得单独说。同一段 3e6 次循环的脚本，直接跑源码 21.5ms，用预先编译好的字节码跑 21.0ms，单独编译（<code>-o</code>）4.0ms，而 <code>-e 'print(1)'</code> 的进程启动基线是 3.9ms。也就是说编译 3e6 次循环的代码只花了大概 0.1ms，<strong>编译成本几乎为零</strong>。这跟"使用现成字节码省时间"的直觉相反，原因是引擎初始化一次、脚本编译一次，而运行时间与循环规模成正比。对 10kB 的嵌入式场景，省字节码体积（下面说）比省编译时间更有意义。</p>
+<h2>字节码：一个文件 1768 字节，还能再砍 30%</h2>
+<p><code>mqjs -o</code> 把编译结果落到文件，<code>-b</code> 读回来。mandelbrot 这个测试的字节码是 1768 字节，而它的源码 1290 字节，字节码比源码还大，因为 debug 信息（行列号）在里面。三个开关的数据：</p>
+<table>
+<thead>
+<tr>
+<th>配置</th>
+<th>大小</th>
+<th>变化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>默认（64 位）</td>
+<td>1768</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>--no-column</code></td>
+<td>1640</td>
+<td>−7.2%</td>
+</tr>
+<tr>
+<td><code>-m32</code></td>
+<td>1244</td>
+<td>−29.6%</td>
+</tr>
+</tbody>
+</table>
+<p><code>-m32</code> 在 64 位主机上生成 32 位目标机的字节码，这不是"压缩"，而是整套 word 尺寸从 8 字节降到 4 字节，能省近三成。README 说行号和列号用指数哥伦布编码压，那个 <code>--no-column</code> 的 128 字节就是列号信息的全部成本，128 字节换 100% 的列号定位。</p>
+<p>字节码还有一条安全约束，README 写得很直接："bytecode is not verified before being executed. Only run JavaScript bytecode from trusted sources."</p>
+<p>我验证了一下这句话有多硬。拿 mandelbrot 的 1768 字节字节码，只把中间一个字节 <code>^0xff</code>：</p>
+<table>
+<thead>
+<tr>
+<th>修改位置</th>
+<th>返回码</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>偏移 40</td>
+<td>0</td>
+<td>正常跑完（内容改了但不致命）</td>
+</tr>
+<tr>
+<td>偏移 100</td>
+<td>−11</td>
+<td><strong>SIGSEGV</strong></td>
+</tr>
+<tr>
+<td>偏移 200</td>
+<td>−11</td>
+<td><strong>SIGSEGV</strong></td>
+</tr>
+<tr>
+<td>偏移 400</td>
+<td>−11</td>
+<td><strong>SIGSEGV</strong></td>
+</tr>
+</tbody>
+</table>
+<p><code>JS_LoadBytecode</code> 只检查三样：magic（<code>fb ac 01 80</code>）、版本号、base_addr 是否等于 <code>hdr+1</code>。除此之外一个字节都不校验，也不做操作码合法性检查，134 个操作码的 opcode table 和栈深信息都踩在信任上。改一个字节就是段错误，这就是"只能跑可信字节码"的实证，也是任何把用户 JS 编译成字节码再分发的场景必须先审的内容：你自己编的字节码，改了它的内容就等于改了你的进程。</p>
+<h2>一次算账</h2>
+<p>把散落的数字凑起来看这条 10kB 的承诺实际上是什么：</p>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>字节</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>sizeof(JSContext)</code></td>
+<td>248</td>
+</tr>
+<tr>
+<td>33 个类的 <code>class_proto</code> 表（2×33×8）</td>
+<td>528</td>
+</tr>
+<tr>
+<td>标准库在堆里创建的对象</td>
+<td>5656</td>
+</tr>
+<tr>
+<td><strong>引擎启动后的底噪</strong></td>
+<td><strong>6432</strong></td>
+</tr>
+<tr>
+<td>10kB 预算里剩下的</td>
+<td>3808</td>
+</tr>
+<tr>
+<td>段错误阈值（实测）</td>
+<td>≈3900</td>
+</tr>
+<tr>
+<td><code>assert</code> 的阈值</td>
+<td>1024</td>
+</tr>
+</tbody>
+</table>
+<p>这张表的读法是：6482 是"打开引擎"的成本，3808 是你能用来写业务逻辑的空间，3900 以下开始段错误，1024 是引擎自己守的那条线，中间差了 2876 字节，就是你作为宿主必须自己检查的部分。<code>JS_NewContext</code> 返回 NULL 时你只能选择不做，但它不会告诉你"还差点"。</p>
+<h2>一个开发者的视角</h2>
+<p>要不要用 mquickjs 这个判断，我觉得可以简化成三个问题。</p>
+<p>第一，你的脚本有没有 3800 字节堆的余地。稍微复杂一点的配置解析、几十个字符串的字符串表、带一点递归的业务逻辑，我实测的 JSON.parse 场景（8 个元素的数组加一个对象）在 8kB 的限下就能过（它不需要 6432 的底噪之外更多东西），mandelbrot 的 10kB 限制下也在跑。但你要在心里有数：底噪已经占了 62.8%。</p>
+<p>第二，你能不能接受"没有验证的字节码"这条。只有一种用法是安全的：字节码和引擎一起烧进 ROM，二者都不接触外部输入。一旦你要从网络拉字节码，或者允许脚本现场编译，就得自己加验证层，或者干脆不用字节码，源码在编译期会走完整解析器，<code>eval</code> 都会被拒。</p>
+<p>第三，你的 C 代码和 JS 交互多不多。它用压缩式 GC，对象地址每次分配都可能移动，README 里那条规则是：不要在你自己的 C 里持有 <code>JSValue</code>，只能持有指针，用 <code>JS_PushGCRef()</code>/<code>JS_PopGCRef()</code> 保住临时引用。<code>DEBUG_GC</code> 这个编译开关会把每次分配都强制移动对象，用它能查出漏掉的 <code>JSValue</code>——这是我见过的查压缩式 GC 错最快的办法，在写第一行宿主代码之前就该先打开它。</p>
+<p>最后有个细节我挺喜欢：引擎的 <code>JS_NewContext</code> 返回 NULL 时什么都不解释，<code>assert</code> 只保证 1024。写嵌入式的实际做法是，把 <code>mem_size</code> 算到 <code>sizeof(JSContext) + 2*class_count*JSValue + 你的 stdlib 对象 + 你的业务峰值 + 两倍余量</code>，然后在开发机上用 <code>-d</code> 把峰值打出来。10kB 那句话是这次基线测量，不是你的预算——这两件事搞混了就会在客户的板子上撞段错误。</p>
+<p>参考：<a href="https://github.com/bellard/mquickjs">bellard/mquickjs</a></p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
