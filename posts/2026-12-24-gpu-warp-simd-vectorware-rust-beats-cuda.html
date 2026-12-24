@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>把 GPU warp 当 SIMD 通道用：VectorWare 的 Rust 凭什么比手调 CUDA 快 18% - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>把 GPU warp 当 SIMD 通道用：VectorWare 的 Rust 凭什么比手调 CUDA 快 18%</h1>
+<time>2026-12-24</time>
+<ul>
+<li>Rust</li>
+<li>GPU</li>
+<li>SIMD</li>
+<li>编译器</li>
+<li>性能</li>
+</ul>
+<hr />
+<p>VectorWare 在 12 月 23 日放了一篇博客，标题直接叫「Beating optimized CUDA by 18% with ordinary Rust」。HN 上 381 分，讨论 18 条。看标题像是营销，但里面有一组可以自己算的东西：一个叫 hyalite 的开源 Rust Smith-Waterman 库，团队只做了三处很小的改动（把内部 SIMD 换成 portable SIMD、把给每个线程的输入块从几 KB 加到 2 MiB、让内存读取变成连续长跑），就在五块 NVIDIA GPU 上全面快过了 CUDASW++ 4.0。后者是 Mainz 大学和 NVIDIA 工程师一起写的，为每一代 GPU 单独一条代码路径，还用了 Hopper 上的 DPX 指令。</p>
+<p>我把文章里的数字全部重算了一遍，也从 hyalite 的源码里翻出几个「为什么能快」的细节，再对一下 HN 评论区那几条站得住的反对意见。</p>
+<h2>先算账：五个百分比都对得上</h2>
+<p>文章给的是 GCUPS（每秒十亿次单元更新）的原始值，和百分比两套数。逐条复算：</p>
+<table>
+<thead>
+<tr>
+<th>GPU</th>
+<th>CUDASW++ 4.0</th>
+<th>hyalite + VectorWare</th>
+<th>原文百分比</th>
+<th>复算</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GB10（DGX Spark）</td>
+<td>1629</td>
+<td>1925</td>
+<td>18%</td>
+<td>18.17%</td>
+</tr>
+<tr>
+<td>H100</td>
+<td>4073</td>
+<td>4727</td>
+<td>16%</td>
+<td>16.06%</td>
+</tr>
+<tr>
+<td>B200</td>
+<td>4325</td>
+<td>5009</td>
+<td>16%</td>
+<td>15.82%</td>
+</tr>
+<tr>
+<td>L40S</td>
+<td>3850</td>
+<td>4076</td>
+<td>6%</td>
+<td>5.87%</td>
+</tr>
+<tr>
+<td>A100</td>
+<td>1694</td>
+<td>1758</td>
+<td>4%</td>
+<td>3.78%</td>
+</tr>
+</tbody>
+</table>
+<p>五条全部在 0.2 个百分点以内吻合。这说明百分比是拿原始值算出来的，不是反向凑的。</p>
+<p>接下来是我觉得文章没明说的那个规律：优势幅度的排序是 GB10 18% &gt; H100 16% ≈ B200 16% &gt; L40S 6% &gt; A100 4%。最后两名正好是两张没有 DPX 指令的卡：Hopper（H100）以后才引入 DPX，L40S 是 Ada 架构，A100 是 Ampere。CUDASW++ 4.0 的仓库 README 写得很清楚：需要 Ampere 或更新，旧架构"缺少特定指令的硬件支持，会以降低的速度运行或根本不能运行"。</p>
+<p>也就是说，CUDASW++ 在 H100/B200 上跑的是它最强的那条路（DPX 硬件加速动态规划），hyalite 仍然赢 16%；在两张没有 DPX 的卡上，CUDASW++ 换用别的内核，hyalite 领先幅度就掉到 4-6%。这个模式一致到不太可能是巧合，而且它是对 VectorWare 有利的解读（你赢的是对手的强项），不需要藏在脚注里。文章没把这句话说出来，但数字本身已经说了。</p>
+<p>另一处容易被误读的是 CPU 基线：图里「hyalite on CPU」那一列从 98 跳到 867，差了 8.8 倍。HN 上有人按这张图质疑"基准应该保持不变"。作者的回答是每行的 CPU 基线就是对应那台机器的 CPU 跑出来的：高档 GPU 配的当然是高档 CPU，不是同一台机器。图表把五个不同平台塞在一个坐标轴里，确实容易看走眼，这一点作者的排版有责任。</p>
+<h2>为什么普通 Rust 能赢 CUDA（机制部分）</h2>
+<p>这几段是我认为全篇最值钱的地方。VectorWare 的做法绕开了「发明另一个 GPU 语言」这条路，只做了两层映射：</p>
+<p><strong>第一层：<code>std::thread</code> 映射到 warp。</strong> 一个 warp 有自己的程序计数器、自己的寄存器文件、能被调度器独立切换，和 CPU 线程的行为最接近；反过来把 <code>std::thread</code> 映射到 GPU 的 lane 是错的：lane 不独立调度，分支分歧时硬件会把两条路径串行执行，并发收益归零。他们 3 月那篇博客（<code>threads-on-gpu</code>）把这个取舍讲得很清楚：每个 lane 更像一块 SIMD 通道，而不是一个执行上下文。</p>
+<p><strong>第二层：<code>core::simd::Simd&lt;T, N&gt;</code> 映射到 warp 的 32 条 lane。</strong> 这是 8 月那篇 <code>simd-on-gpu</code> 的内容。一个 <code>Simd&lt;i16, 32&gt;</code> 正好一个元素一条 lane，加法编译成一条 warp 指令。归约走 warp shuffle，掩码走 ballot/vote，<code>simd_swizzle!</code> 走的是 GPU 上本来就有的 shuffle 原语。</p>
+<p>这两层挑出来，那么 CPU 上的四条性能建议就有了 GPU 的等价物：</p>
+<ul>
+<li>线程用满 → warp 用满</li>
+<li>SIMD 用满 → lane 用满（不写 SIMD 的线程，warp 里 31 条 lane 在空转）</li>
+<li>少竞争 → 少等</li>
+<li>数据靠近 → 寄存器/缓存</li>
+</ul>
+<p><strong><code>Simd&lt;T, N&gt;</code> 是唯一对不齐的地方</strong>：CPU 上 N 可以取 1..64，GPU 硬件固定 32 lane（NVIDIA），取小了 lane 空转，取大了就得一个元素装多份。所以他们给 warp 定义了一套带类型的 IR（ballot、shuffle、reduction、scan、gather、scatter、原子、以及超宽向量的 strip mining），并且做了一个能在 CPU 上跑的参考解释器做差分测试，相当于给 lane 级程序写了个 Miri。</p>
+<h2>hyalite 改了什么，我读了源码</h2>
+<p>hyalite 是独立作者（Psy-Fer）的纯 Rust 实现，19 个 star，最后一次推到 2026 年 8 月。README 里有一句承诺值得抄下来：「同一份输入，每个 backend 返回逐 bit 相同的结果：同一个分数、同一个库索引、同一个结束位置。选中的 backend 只影响性能，不影响结果。」这份契约写在仓里的 <code>DETERMINISM.md</code>。</p>
+<p>我把它 <code>src/inter.rs</code> 的内核注释翻出来，看它怎么组织 SIMD：</p>
+<div class="highlight"><pre><span></span><code><span class="c1">//! One query is aligned against a whole batch of database sequences at once,</span>
+<span class="c1">//! with database sequence k occupying SIMD lane k.</span>
+<span class="c1">//! It runs at whichever of i8/i16/i32 the width proof selected.</span>
+</code></pre></div>
+
+<p>中文就是：一条查询语句对一整批数据库序列同时比对，第 k 条序列占第 k 条 lane。分数宽度在构造数据库时由宽度证明选出来（i8/i16/i32 三档）。NEON 后端的常量写死了 <code>LANES = 16</code>、<code>Elem = i8</code>，向量类型 <code>int8x16_t</code>，16 条 lane，不是 32。同一个文件里 SSE4.1 是 16 lane、AVX2 是 32 lane，三种元素宽度 <code>i8</code>/<code>i16</code>/<code>i32</code> 各有一套后端（16/8/4 条 lane），靠 trait 的关联常量定下来。</p>
+<p>这个细节值得停一下：hyalite 原本的 NEON 路径是 16 lane，把它搬到 GPU 上的 32 lane warp，等于每条 lane 要做两倍宽度的活，但代码没改，只是 N 换成 32。portable SIMD 真正的价值就在这里：它把 lane 数变成了一个编译期参数。</p>
+<p>还有一处更硬的证据：README 明确说 hyalite 是 Opal（Martin Šošić）的 Rust 重实现，用的是 Rognes 的 inter-sequence SIMD 算法，而且不复制 Opal 的源码。也就是说它并非把某段 CUDA 抄过来翻译成 Rust，这个库是从算法层面重新写了一遍。</p>
+<h2>分段的三步提升，可以算</h2>
+<p>blake3 那组数字是我认为最能说明问题的：</p>
+<table>
+<thead>
+<tr>
+<th>版本</th>
+<th>吞吐</th>
+<th>相对 CPU</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CPU</td>
+<td>31.3 GB/s</td>
+<td>1.0x</td>
+</tr>
+<tr>
+<td>GPU，未改</td>
+<td>8.1 GB/s</td>
+<td>0.26x</td>
+</tr>
+<tr>
+<td>GPU + portable SIMD</td>
+<td>76.8 GB/s</td>
+<td>2.45x</td>
+</tr>
+<tr>
+<td>GPU + 每线程 2 MiB</td>
+<td>95.0 GB/s</td>
+<td>3.04x</td>
+</tr>
+<tr>
+<td>GPU + 连续读</td>
+<td>103.3 GB/s</td>
+<td>3.30x</td>
+</tr>
+</tbody>
+</table>
+<p>未改的 GPU 只有 CPU 的 <strong>26%</strong>，这是「把 CPU 代码原样丢给 GPU 会变慢」的反面教材。原因文章说得很具体：blake3 的 SIMD 是按具体 CPU 写的 <code>core::arch</code> intrinsics，换到 GPU 上完全不吃 SIMD（同一条 lane 只做 1/32 的活）。换成 portable SIMD 之后一次性涨 9.5 倍到 76.8，超过了 CPU 的 2.45 倍。</p>
+<p>第二步的 95.0 很有意思：blake3 的并行是把输入切成几 KB 的小块，线程每次取块都要协调。CPU 上几十个线程协调成本可以忽略，GPU 上几百个线程花在协调上的时间超过哈希本身。给它 2 MiB 一块，涨到 95.0。第三步连续读（让内存访问变成相邻地址的长跑），103.3。</p>
+<p>还有一个数字上可对照的细节：文章也说「给 CPU 的 portable SIMD 版本，单核和 10 核上比 blake3 手写 NEON 快约 20%，20 核全开只快 2%（1 GiB）/5%（8 GiB）」。复算：单核 2.1→2.5 是 19.0%，10 核 20→24.5 是 22.5%，20 核 31.3→31.8 是 1.6%。对得上。最后那个 2% 说明什么？<strong>核数越多，内存带宽越成为瓶颈</strong>，SIMD 的收益被带宽吃掉了，这是对文章自己论点的约束。</p>
+<h2>反对意见里站得住的那几条</h2>
+<p>HN 评论区有几条值得记：</p>
+<ol>
+<li><strong>「warp 就是 CPU 的向量单元」这个说法太简化。</strong> 反驳集中在共享内存、内存层次、sub-warp 操作、warp 调度、寄存器 bank 分区，还有跨 host 的集合通信。作者自己也把 "<em>is</em>" 改口成 "can be substituted"（在特定情况下）。这一条我同意：把 warp 当 SIMD 单元可以推出正确的<strong>编程方式</strong>，推不出<strong>性能模型</strong>，内存访问模式和分歧控制才是 GPU 真正难的地方。</li>
+<li>分歧（divergence）没解决。 只要分支不一致，硬件就 mask 掉不活跃的 lane 并串行执行每条路径。portable SIMD 的 lane 是纯数据并行，没有条件分支问题，所以这套模型只擅长「无分支数据并行」这类负载；它不是通用 GPU 编程的替代品。</li>
+<li>图的坐标轴有误导。 上面说的 CPU 基线 98→867 的 8.8 倍跨度。</li>
+<li>泛化性未知。 评论里有人问 register-heavy 负载（64×64→128 位 Montgomery 乘法、进位无关乘法）能不能撑住这套映射，作者没答。这个问题我觉得问得很准：warp 的寄存器文件是固定的，Simd<u32, 32> 做宽整数运算时会撞寄存器压力墙。</li>
+</ol>
+<p>作者对「为什么最终更快」也说还没分析完，只说是 "on the order of normal CPU code" 的编译时间。这个回答没给出 PTX/SASS 层面的原因，算是留了个坑。</p>
+<h2>我的判断</h2>
+<p>这篇博客最值钱的是它给出了一个<strong>可证伪的、自己算得出来的表</strong>，而不是那句"18% 更快"。复算之后我认为结论成立，而且还有余量：赢的是 CUDASW++ 的强项（H100/B200 的 DPX 路径），在弱项（A100/L40S）上领先幅度收缩，这符合「真赢」的形态，不符合「挑软柿子」的形态。</p>
+<p>如果从开发者角度带走三件可以马上做的事：</p>
+<p><strong>一、检查你的 crate 有没有用 <code>core::arch</code> 的 vendor intrinsics。</strong> 换成 <code>core::simd</code> 之后同一份代码能吃到 x86 SSE/AVX2、ARM NEON、GPU warp lane 三份硬件。代价是 nightly（portable_simd 还没稳定）。hyalite 的做法是保留 <code>int8x16_t</code> 常量写成 <code>LANES</code>，这样 lane 数可以在编译期被别处替换。如果你的代码里 lane 数是硬编码的字符串字面量，先把它提取成常量。</p>
+<p><strong>二、把"线程粒度"和"数据块"分开看。</strong> blake3 的例子给出的规律是：块大小太小（几 KB）、线程太多（几百个）时，协调成本会压过计算。这个数字跟"多少个核"无关，跟"每块多少字节"有关。做并行哈希、并行排序这类切块任务时，先量一下同核数下块大小从 64KB 调到 2MiB 的曲线，再决定默认值，这个参数常被写死成 <code>chunks_exact(1024)</code> 之类的值。</p>
+<p><strong>三、别拿「有 SIMD」当性能卖点，要量出「SIMD 有没有被目标架构接住」。</strong> 这个实验里 blake3 原版在 GPU 上掉到 CPU 的 26%，原因是 <code>core::arch</code> intrinsics 在非目标架构上是<strong>空操作</strong>，不是自动降级成标量：编译通过，跑得比标量还慢。这是个非常隐蔽的坑：代码里有 AVX2、NEON 的标注，换个架构编译不报错，性能直接砍掉 30 倍。要么上 portable SIMD，要么给每条 intrinsics 路径配一个按 <code>#[cfg(target_arch)]</code> 分派的标量回退，并用 <code>criterion</code> 在两个架构上各跑一遍 baseline 对照。</p>
+<p>原文：<a href="https://www.vectorware.com/blog/beating-cuda-with-ordinary-rust/">https://www.vectorware.com/blog/beating-cuda-with-ordinary-rust/</a>
+hyalite：<a href="https://github.com/Psy-Fer/hyalite">https://github.com/Psy-Fer/hyalite</a>
+CUDASW++ 4.0：<a href="https://github.com/asbschmidt/CUDASW4">https://github.com/asbschmidt/CUDASW4</a></p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
