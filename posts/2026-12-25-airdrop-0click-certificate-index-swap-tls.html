@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>一张坏证书换掉整条链：AirDrop 的 0-click 是怎么从 TLS 解析差异长出来的 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>一张坏证书换掉整条链：AirDrop 的 0-click 是怎么从 TLS 解析差异长出来的</h1>
+<time>2026-12-25</time>
+<ul>
+<li>安全</li>
+<li>漏洞分析</li>
+<li>TLS</li>
+<li>Apple</li>
+</ul>
+<hr />
+<p>Apple 在 12 月 21 日修了 CVE-2026-114015，公告一句话：certificate validation issue，攻击者在「privileged network position」可以拦截流量。CVSS 8.1，向量 <code>AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H</code>，CWE-295。</p>
+<p>按公告读，这是又一个中间人读明文的洞。Calif 的 Stefan Esser 不这么看。他们把同一个 bug 接到了 AirDrop 上，做出一条针对 iOS 27.3 的完整 0-click 链：一台没有任何账号密钥的笔记本，在手机设成「仅限联系人」的情况下，把一封 PDF 圣诞卡送到了 iPhone 18 Pro 上，手机自己打开，然后链在第 4、5 环（PDF 阅读器逃逸 + 内核）交给了他们自己的两个 exploit。后面两环没公开，前两环讲得很细。</p>
+<p>真正值得读的是两样东西（不是那个视频）：一个 12 行的 C 循环里「丢掉的叶子证书」和「下一步用的叶子证书」不是同一个对象，以及 AirDrop 用来判断「你是不是我主人」的那个标识符，恰好就是证书里的一个字段。</p>
+<h2>差别不在校验，在索引</h2>
+<p>修复前后只动了一个函数：<code>libboringssl.dylib</code> 从 583.62.1 到 583.62.2，glue 代码里 <code>boringssl_helper_copy_certificates_from_CRYPTO_BUFFERs</code> 改了。这个函数把 peer 发来的一串 <code>CRYPTO_BUFFER</code>（BoringSSL 里「先不解析、只是引用计数的字节块」）逐个转成 <code>SecCertificateRef</code>。</p>
+<p>原版是「转不出来就跳过」：</p>
+<div class="highlight"><pre><span></span><code><span class="k">for</span><span class="w"> </span><span class="p">(</span><span class="n">i</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span><span class="w"> </span><span class="n">i</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="n">sk_num</span><span class="p">(</span><span class="n">buffers</span><span class="p">);</span><span class="w"> </span><span class="n">i</span><span class="o">++</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">buffer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sk_value</span><span class="p">(</span><span class="n">buffers</span><span class="p">,</span><span class="w"> </span><span class="n">i</span><span class="p">);</span>
+<span class="w">    </span><span class="n">cert</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">SecCertificateCreateWithBytes</span><span class="p">(</span><span class="n">kCFAllocatorDefault</span><span class="p">,</span>
+<span class="w">               </span><span class="n">CRYPTO_BUFFER_data</span><span class="p">(</span><span class="n">buffer</span><span class="p">),</span><span class="w"> </span><span class="n">CRYPTO_BUFFER_len</span><span class="p">(</span><span class="n">buffer</span><span class="p">));</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">cert</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="nb">NULL</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">os_log_error</span><span class="p">(</span><span class="n">log</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;Failed to extract certificate #%zu&quot;</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="kt">size_t</span><span class="p">)</span><span class="n">i</span><span class="p">);</span>
+<span class="w">        </span><span class="k">continue</span><span class="p">;</span><span class="w">                       </span><span class="c1">// ← 跳过，数组下标前移</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="n">CFArrayAppendValue</span><span class="p">(</span><span class="n">certificates</span><span class="p">,</span><span class="w"> </span><span class="n">cert</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>补丁只给 <code>i == 0</code> 加了一个提前返回：</p>
+<div class="highlight"><pre><span></span><code><span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">cert</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="nb">NULL</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="o">+</span><span class="w">       </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">i</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="o">+</span><span class="w">           </span><span class="n">os_log_error</span><span class="p">(</span><span class="n">log</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;Failed to extract certificate #%zu&quot;</span><span class="p">,</span><span class="w"> </span><span class="p">(</span><span class="kt">size_t</span><span class="p">)</span><span class="mi">0</span><span class="p">);</span>
+<span class="o">+</span><span class="w">           </span><span class="n">CFRelease</span><span class="p">(</span><span class="n">certificates</span><span class="p">);</span>
+<span class="o">+</span><span class="w">           </span><span class="k">return</span><span class="w"> </span><span class="nb">NULL</span><span class="p">;</span>
+<span class="o">+</span><span class="w">       </span><span class="p">}</span>
+<span class="w">        </span><span class="n">os_log_error</span><span class="p">(</span><span class="n">log</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;Failed to extract certificate #%zu&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">i</span><span class="p">);</span>
+<span class="w">        </span><span class="k">continue</span><span class="p">;</span>
+<span class="w">    </span><span class="p">}</span>
+</code></pre></div>
+
+<p>于是顺序变成：peer 的叶子证书是 <code>#0</code>，攻击者放一张解析不了但能通过前面步骤的证书在 <code>#0</code>，真证书 <code>#1</code> 顺势顶上来，后面所有人调用的「leaf」都是 <code>#1</code>。<code>#1</code> 可以是任意一个人的真实证书。</p>
+<p>旧的 coreTLS 反倒是对的。它的同一段循环里每一步都套了 <code>require(...)</code>，一张证书解析失败整份列表就废掉。换库时把这段重写成「更宽容」的版本，宽容的地方正是下标。</p>
+<h2>BoringSSL 到底看了什么</h2>
+<p>关键问题：证书被丢掉之前，BoringSSL 已经从中用掉了公钥。它没有完整解析 X.509，走的是 <code>upstream BoringSSL, ssl/ssl_cert.cc</code> 里的 <code>ssl_cert_skip_to_spki</code>：</p>
+<div class="highlight"><pre><span></span><code><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="n">CBS_get_asn1</span><span class="p">(</span><span class="o">&amp;</span><span class="n">buf</span><span class="p">,</span><span class="w"> </span><span class="o">&amp;</span><span class="n">toplevel</span><span class="p">,</span><span class="w"> </span><span class="n">CBS_ASN1_SEQUENCE</span><span class="p">)</span><span class="w"> </span><span class="o">||</span>
+<span class="w">    </span><span class="n">CBS_len</span><span class="p">(</span><span class="o">&amp;</span><span class="n">buf</span><span class="p">)</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="mi">0</span><span class="w"> </span><span class="o">||</span>
+<span class="w">    </span><span class="o">!</span><span class="n">CBS_get_asn1</span><span class="p">(</span><span class="o">&amp;</span><span class="n">toplevel</span><span class="p">,</span><span class="w"> </span><span class="n">out_tbs_cert</span><span class="p">,</span><span class="w"> </span><span class="n">CBS_ASN1_SEQUENCE</span><span class="p">)</span><span class="w"> </span><span class="o">||</span>
+<span class="w">    </span><span class="o">!</span><span class="n">CBS_get_optional_asn1</span><span class="p">(</span><span class="n">out_tbs_cert</span><span class="p">,</span><span class="w"> </span><span class="n">nullptr</span><span class="p">,</span><span class="w"> </span><span class="n">nullptr</span><span class="p">,</span><span class="w"> </span><span class="p">...)</span><span class="w"> </span><span class="o">||</span><span class="w">  </span><span class="c1">// version</span>
+<span class="w">    </span><span class="o">!</span><span class="n">CBS_get_asn1</span><span class="p">(</span><span class="n">out_tbs_cert</span><span class="p">,</span><span class="w"> </span><span class="n">nullptr</span><span class="p">,</span><span class="w"> </span><span class="n">CBS_ASN1_INTEGER</span><span class="p">)</span><span class="w"> </span><span class="o">||</span><span class="w">       </span><span class="c1">// serialNumber</span>
+<span class="w">    </span><span class="o">!</span><span class="n">CBS_get_asn1</span><span class="p">(</span><span class="n">out_tbs_cert</span><span class="p">,</span><span class="w"> </span><span class="n">nullptr</span><span class="p">,</span><span class="w"> </span><span class="n">CBS_ASN1_SEQUENCE</span><span class="p">)</span><span class="w"> </span><span class="o">||</span><span class="w">      </span><span class="c1">// signature alg</span>
+<span class="w">    </span><span class="o">!</span><span class="n">CBS_get_asn1</span><span class="p">(</span><span class="n">out_tbs_cert</span><span class="p">,</span><span class="w"> </span><span class="n">nullptr</span><span class="p">,</span><span class="w"> </span><span class="n">CBS_ASN1_SEQUENCE</span><span class="p">)</span><span class="w"> </span><span class="o">||</span><span class="w">      </span><span class="c1">// issuer</span>
+<span class="w">    </span><span class="o">!</span><span class="n">CBS_get_asn1</span><span class="p">(</span><span class="n">out_tbs_cert</span><span class="p">,</span><span class="w"> </span><span class="n">nullptr</span><span class="p">,</span><span class="w"> </span><span class="n">CBS_ASN1_SEQUENCE</span><span class="p">)</span><span class="w"> </span><span class="o">||</span><span class="w">      </span><span class="c1">// validity</span>
+<span class="w">    </span><span class="o">!</span><span class="n">CBS_get_asn1</span><span class="p">(</span><span class="n">out_tbs_cert</span><span class="p">,</span><span class="w"> </span><span class="n">nullptr</span><span class="p">,</span><span class="w"> </span><span class="n">CBS_ASN1_SEQUENCE</span><span class="p">))</span><span class="w"> </span><span class="p">{</span><span class="w">      </span><span class="c1">// subject</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nb">false</span><span class="p">;</span>
+<span class="p">}</span>
+<span class="k">return</span><span class="w"> </span><span class="nb">true</span><span class="p">;</span>
+</code></pre></div>
+
+<p>第二参数一律是 <code>nullptr</code>，意思是「内容我不要」。它只数槽位：serialNumber 的位置上有个 INTEGER，后面四个 SEQUENCE，然后就是 SPKI，那个才认真解析。它不看证书签名，也不看后面还有什么。后面那句是重点：BoringSSL 只用 <code>#0</code> 的公钥验握手签名（<code>AC:H</code> 里那个 H 就来自这里），而 <code>#0</code> 是攻击者自己签的，签名当然对。真正被用来判身份的 <code>#1</code>，从来没有被要求与那把公钥一致。</p>
+<p>Apple 的 <code>SecCertificateParse</code> 则是「遇到第一处不喜欢就退」，<code>OSX/sec/Security/SecCertificate.c</code> 里：</p>
+<div class="highlight"><pre><span></span><code><span class="n">__Require_Quiet</span><span class="p">(</span><span class="n">tbsCert</span><span class="p">.</span><span class="n">serialNum</span><span class="p">.</span><span class="n">data</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="nb">NULL</span><span class="w"> </span><span class="o">&amp;&amp;</span>
+<span class="w">                </span><span class="n">tbsCert</span><span class="p">.</span><span class="n">serialNum</span><span class="p">.</span><span class="n">length</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="o">&amp;&amp;</span>
+<span class="w">                </span><span class="n">tbsCert</span><span class="p">.</span><span class="n">serialNum</span><span class="p">.</span><span class="n">length</span><span class="w"> </span><span class="o">&lt;=</span><span class="w"> </span><span class="mi">37</span><span class="p">,</span><span class="w"> </span><span class="n">badCert</span><span class="p">);</span>
+</code></pre></div>
+
+<p>跨库接口错位的形状很清楚：<strong>一个库挑着看，另一个库全量看</strong>，中间没有一句话约定「放弃的那份，和留下来救场的那份，必须指同一个密钥」。作者翻遍了调用方，找「BoringSSL 用过的 key 和最终存活的证书被比对过吗」，没找到。<code>SSL_get0_peer_pubkey</code> 只出现在 raw public key 那个分支里，而 AirDrop 的旧传输不走那里。</p>
+<p>作者顺手测了 13 种「怎么把证书弄坏」：40 字节序列号（Apple 拒）、version 填 4（拒）、扩展列表存在但空（拒）、notBefore 不是日期（拒）、tbs 尾部多字段（拒）、序列号零字节（拒）、BOOLEAN 写成 01（拒）、整个没签名只留 tbs（拒）……共 8 种拒、5 种接受：同扩展写两次、version 1 但带扩展、负序列号、issuer 和 subject 全空、未知签名算法。他们选了序列号超长那条。</p>
+<h2>AirDrop 的「你是谁」：账号标识符就在证书里</h2>
+<p>同一份代码，同一张证书，在别处只是「读不了 TLS」，在 AirDrop 上是「你被当成主人」，因为 AirDrop 认证的身份不是主机名，是 Apple Account。</p>
+<p>收方的守护进程 <code>sharingd</code> 做的第一件事是：在握手还没结束时，从 leaf 证书的 subject 里抠出 <code>CN=com.apple.idms.appleid.prd.&lt;46 字符账号标识符&gt;</code>，然后问一句「这是我自己的账号，还是通讯录里某人的」。都不是，直接 TLS alert 断开，所以陌生人连手机名字都看不到。</p>
+<p>第二层是 sender 在第一份请求里带上的一份「校验记录」，几 KB，Apple 签的，用 <code>AppleIDValidationRecordSigning05</code> 证书，里面是个 plist：<code>altDsID</code>（和证书 subject 里那个 46 字符完全相同）、<code>ValidatedEmailHashes</code>、<code>ValidatedPhoneHashes</code>、<code>ValidAsOf</code>、<code>SuggestValidDuration = 2592000</code>（30 天）。它不引用任何证书、任何公钥、任何设备，只写账号名字。<code>sharingd</code> 验完 Apple 的签名，拿标识符跟证书里那个对一下，再去通讯录里找「邮箱/手机的 SHA-256 在记录里」的人。</p>
+<p>于是攻击链的因果是这样的：<code>#0</code> 被丢、<code>#1</code> 顶上来 → 读出来的 altDSID 是别人的 → 如果那恰好是你自己的账号标识符，通讯录连查都不查，iOS 对「自己另一台设备」的信任等级远高于通讯录里的人。实测日志：</p>
+<div class="highlight"><pre><span></span><code><span class="n">sharingd</span><span class="p">(</span><span class="n">libboringssl</span><span class="p">.</span><span class="n">dylib</span><span class="p">)</span> <span class="o">&lt;</span><span class="n">Error</span><span class="o">&gt;</span><span class="p">:</span> <span class="n">boringssl_helper_copy_certificates_from_CRYPTO_BUFFERs</span><span class="p">(</span><span class="mi">167</span><span class="p">)</span>
+                                       <span class="n">Failed</span> <span class="n">to</span> <span class="n">extract</span> <span class="n">certificate</span> <span class="o">#</span><span class="mi">0</span>
+<span class="n">sharingd</span> <span class="o">&lt;</span><span class="n">Notice</span><span class="o">&gt;</span><span class="p">:</span> <span class="n">Found</span> <span class="n">same</span> <span class="n">account</span> <span class="n">match</span>
+<span class="n">sharingd</span> <span class="o">&lt;</span><span class="n">Notice</span><span class="o">&gt;</span><span class="p">:</span> <span class="n">Matching</span> <span class="n">altDSID</span> <span class="n">found</span> <span class="o">&lt;</span><span class="n">private</span><span class="o">&gt;</span> <span class="o">-</span> <span class="n">accepting</span> <span class="n">connection</span>
+<span class="n">sharingd</span><span class="p">(</span><span class="n">libboringssl</span><span class="p">.</span><span class="n">dylib</span><span class="p">)</span> <span class="o">&lt;</span><span class="n">Notice</span><span class="o">&gt;</span><span class="p">:</span> <span class="n">Certificate</span> <span class="n">verification</span> <span class="n">result</span><span class="p">:</span> <span class="n">OK</span>
+<span class="n">sharingd</span> <span class="o">&lt;</span><span class="n">Notice</span><span class="o">&gt;</span><span class="p">:</span> <span class="n">Received</span> <span class="n">ASK</span> <span class="n">request</span>
+<span class="n">sharingd</span> <span class="o">&lt;</span><span class="n">Notice</span><span class="o">&gt;</span><span class="p">:</span> <span class="n">Ask</span> <span class="n">request</span> <span class="n">START</span>
+<span class="n">sharingd</span> <span class="o">&lt;</span><span class="n">Notice</span><span class="o">&gt;</span><span class="p">:</span> <span class="n">Ask</span> <span class="n">request</span> <span class="kr">END</span> <span class="o">-</span> <span class="n">Accept</span> <span class="p">{</span><span class="n">didAutoAccept</span><span class="p">:</span> <span class="o">&lt;</span><span class="n">private</span><span class="o">&gt;</span><span class="p">,</span> <span class="p">...}</span>
+<span class="p">...</span>
+<span class="n">sharingd</span> <span class="o">&lt;</span><span class="n">Notice</span><span class="o">&gt;</span><span class="p">:</span> <span class="n">Opening</span> <span class="n">with</span> <span class="n">chosen</span> <span class="n">app</span> <span class="o">&lt;</span><span class="n">private</span><span class="o">&gt;</span>
+</code></pre></div>
+
+<p>从 <code>#0</code> 解析失败到「same account match」十六毫秒；ASK 到 accept 0.2 毫秒；整个传输不到 5 秒，大部分时间是那台笔记本慢。最后两行才是价值所在：自己设备的文件不只是不用确认就收，还会收到就用对应 app 打开，PDF 进 PDF 阅读器。任何需要受害者「点开文档」的 exploit，在这里白拿了点击。1-click 变 0-click。</p>
+<p>实测覆盖：iPhone 18 Pro / iOS 27.3、iPhone 15 Pro / iOS 27.2.1 都成；唯一挡住的是 Lockdown Mode，但仍不要求配对码，弹窗里显示的设备名是 sender 自己选的，可以写成「你的 iPad」。</p>
+<h2>证书和记录去哪弄</h2>
+<p>三种，都不用破解任何东西，因为两者都不是秘密：</p>
+<p>第一次连接时，通讯录里的人就已经能拿到。AirDrop 让对方认出你，靠的就是你亮出证书 + 回记录（一个 DISCOVER 请求即可，不必发文件，对方屏幕没有任何提示）。所以「通讯录里每个存过的人，都可能在你旁边那一次顺手存下这两个东西」。改到 27.3.1 之前，有这两样就能变回你。</p>
+<p>第二种：先有一份某账号的证书加记录，再用这个 bug 向所有存过该账号的手机发 DISCOVER，每台都会回自己的证书 + 记录。</p>
+<p>第三种：受害者自己名下的另一台设备。证书里只比账号名字，不比设备。他们把 27.3.1 手机的证书 + 记录拿去给 27.3 手机，后者照样当主人接受并打开了文件。</p>
+<p>还有第四种。作者说它既不需要通讯录位置，也不用受害者任何一次操作，路过的陌生人就行。另一个跟 TLS 无关的洞，27.3.1 上仍然有效，报给 Apple 了，修完再写。</p>
+<h2>就算不打 TLS</h2>
+<p>这部分 iOS 27.3.1 没修，因为它不用那个 bug。</p>
+<p>AirDrop 的密钥材料三件，都存在设备上：</p>
+<table>
+<thead>
+<tr>
+<th>部件</th>
+<th>存储</th>
+<th>保护</th>
+<th>有效期</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>证书</td>
+<td>keychain</td>
+<td>不保密（会发给别的设备）</td>
+<td>1 年</td>
+</tr>
+<tr>
+<td>私钥</td>
+<td>keychain</td>
+<td>加密，首次解锁后 <code>sharingd</code> 等可读（com.apple.sharing.appleidauthentication 访问组）</td>
+<td>1 年</td>
+</tr>
+<tr>
+<td>校验记录</td>
+<td><code>sharingd</code> 的 preferences 文件</td>
+<td>文件 0600，app sandbox</td>
+<td>30 天</td>
+</tr>
+</tbody>
+</table>
+<p>私钥是普通 2048 位 RSA，不在 Secure Enclave，也没标成不可导出：「允许用这把钥匙的进程，就允许复制它」。他们在自己 27.3 手机上用 exploit 在 <code>sharingd</code> 里跑代码，向 keychain 要私钥，拿到了；再从 preferences 读出记录。</p>
+<p>记录也不用照抄现成的：在 <code>sharingd</code> 里调那个「申请新记录」的函数，不到一分钟 <code>sharingd</code> 就拿着一条当天日期的记录回来，又是 30 天，代码里没找到次数上限。30 天是硬的：把第二台手机的时钟拨快五周，同样的 key / 证书 / 记录，手机把它当陌生人；拨回来又接受了。</p>
+<p>拿着私钥 + 证书 + 记录，笔记本就是该账号的一台真设备。他们连上了另一台 iOS 27.3.1 的手机，它不询问就收了 PDF 并打开；再发一份针对 27.3.1 的 exploit，照样收下并打开。含义很直接：一台设备被拿下，攻击者就能跳到这个账号下所有设备，每台都自动打开。</p>
+<h2>查日志与应对</h2>
+<p>刷过 27.3.1 的手机也会留下痕迹。那边新加的分支会拒绝并打三行，然后发 fatal alert：</p>
+<div class="highlight"><pre><span></span><code>E sharingd(libboringssl.dylib) ... Failed to extract certificate #0
+E sharingd(libboringssl.dylib) ... Unable to extract cached certificates from the SSL_SESSION object
+E sharingd(libboringssl.dylib) ... boringssl_context_handle_fatal_alert ... certificate unknown
+</code></pre></div>
+
+<p>27.3 及更早：同样的第一行，后面接 <code>Found same account match</code>，最坏情况接着就是 <code>Ask request END - Accept</code>。作者第二天从测试机拉日志归档，那一晚每一次伪造会话都在，最旧的一条已有九个半小时。「正常 AirDrop 传输不会产生第一行」。账号标识符在日志里是 <code>&lt;private&gt;</code>。</p>
+<p>几条能做的：升级 27.3.1，而且账号下每台设备都升。修好的手机还能泄露身份被拿去打没修的手机，没修的手机被拿下就能偷钥匙再打修好的手机，这是一个环；升不了就把 AirDrop 设成「接收关闭」（仅限联系人挡不住）；已经丢了私钥的，升级也没用，因为那一步没在伪造任何东西，此时只有「接收关闭」有效；Lockdown Mode 有用，但它只是变成先问你。伪造的身份依旧成立，弹窗可以冒充你自己设备或通讯录里的人。</p>
+<h2>我的读法</h2>
+<p>三点可以带走的：</p>
+<ol>
+<li><strong>「跳过解析失败的项」是个语义决策，不是容错选项。</strong> 列表里的下标是有含义的（<code>#0</code> 是 leaf），静默 <code>continue</code> 会把含义挪位。凡是「解析失败就 drop」的循环，都要问一句：位置本身有没有被下游当数据用过。</li>
+<li><strong>两个库分担同一份数据，缺的是一句约定。</strong> BoringSSL 只验 SPKI 的签名、Security 负责全量解析，中间没有人比对「放弃的那把 key 是不是留下那张证书的」。这类跨组件信任边界比单点解析 bug 难找，也难在一处修掉。</li>
+<li><strong>身份字段只要不跟密钥绑定，篡改成本就是零。</strong> 校验记录里没有证书、没有公钥、没有设备，只写账号名。于是「换一张同账号的证书」不需要伪造任何签名，只要把最前面那张弄坏。</li>
+</ol>
+<p>保留意见：后面三环（PDF 阅读器逃逸、sandbox 逃逸、内核）是作者自己的 exploit，没有公开细节，所以这条链目前的可复现程度只到「自动接收并打开文件」，这已经是完整的 0-click 入口，但「手机被接管」这一段没法独立验证。另外 27.3.1 修的是索引，不是设计：记录只有 30 天、私钥可导出、账号下设备互相全信，这三条都还在。</p>
+<h2>⚠️ 网络安全免责声明</h2>
+<p>本文内容仅供技术研究与安全学习之用。文中描述的漏洞分析、攻击链拆解和代码示例均基于公开披露的安全研究，旨在帮助开发者理解攻击原理、提升安全意识和防御能力。</p>
+<p>请勿将本文所述技术用于任何未经授权的安全测试、渗透攻击或非法用途。任何因滥用本文信息而造成的法律后果，由使用者自行承担，与本文作者无关。</p>
+<p>如发现系统安全漏洞，请通过合法渠道向相关厂商或平台报告，共同维护网络安全生态。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
