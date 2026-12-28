@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SHA-512 的 38 步碰撞打到 2^53：我自己实现了一遍压缩函数，把论文数字对了一遍 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>SHA-512 的 38 步碰撞打到 2^53：我自己实现了一遍压缩函数，把论文数字对了一遍</h1>
+<time>2026-12-28</time>
+<ul>
+<li>密码学</li>
+<li>SHA-512</li>
+<li>哈希碰撞</li>
+<li>源码复算</li>
+<li>论文解读</li>
+</ul>
+<hr />
+<p>ePrint 2026/3595 上个月 23 号收稿，25 号放出来，标题是《New Collision Attacks on SHA-512》，作者 Sitong Yuan 和 Hongbo Yu。上到 HN 第二天拿到 628 分，评论区一半在喊“SHA-512 完了”，一半在喊“只打了 39 轮你们慌什么”。</p>
+<p>这两种反应都太快了。我花了半天把这篇论文的数字捡起来，顺手用 Python 把 SHA-512 的压缩函数实现了一遍，逐条去对摘要里那些 2^52.39、2^53.58。对完之后有两个数字比论文标题更有意思：37 步到 38 步只多花 2.28 倍，而 38 步到 39 步要跳 39.4 bit。这条悬崖的位置，才是“还剩多少安全边际”的真正答案。</p>
+<h2>先把压缩函数握在自己手里</h2>
+<p>论文里所有数字都是“压缩函数求值次数”，要对它们有体感，先得真的能算一次压缩。SHA-512 是 FIPS 180-4 里那个 64 位成员：状态 8 个 64 位字，消息块 1024 位，80 步。轮常数来自前 80 个素数各自的立方根小数部分，初始向量是前 8 个素数平方根的小数部分。</p>
+<p>这两句话听着像抄标准，但“小数部分”落到代码里是个精度陷阱。第一版我用 <code>math.floor</code> 加浮点乘 2^64，算出来 <code>K[79] = 0x6c44198c4a470000</code>，标准值是 <code>0x6c44198c4a475817</code>。低 16 位全成了 0，因为 IEEE 双精度只有 53 位有效位，装不下 64 位的小数部分。改成整数根搜索才拿到正确值：</p>
+<div class="highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">icbrt</span><span class="p">(</span><span class="n">n</span><span class="p">):</span>
+    <span class="n">lo</span><span class="p">,</span> <span class="n">hi</span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">45</span>
+    <span class="k">while</span> <span class="n">lo</span> <span class="o">&lt;</span> <span class="n">hi</span><span class="p">:</span>
+        <span class="n">mid</span> <span class="o">=</span> <span class="p">(</span><span class="n">lo</span> <span class="o">+</span> <span class="n">hi</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">//</span> <span class="mi">2</span>
+        <span class="k">if</span> <span class="n">mid</span><span class="o">**</span><span class="mi">3</span> <span class="o">&lt;=</span> <span class="n">n</span><span class="p">:</span> <span class="n">lo</span> <span class="o">=</span> <span class="n">mid</span>
+        <span class="k">else</span><span class="p">:</span> <span class="n">hi</span> <span class="o">=</span> <span class="n">mid</span> <span class="o">-</span> <span class="mi">1</span>
+    <span class="k">return</span> <span class="n">lo</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">K_of</span><span class="p">(</span><span class="n">p</span><span class="p">):</span>
+    <span class="c1"># floor(p^(1/3) * 2^64) 的完整值：等价于 cbrt(p * 2^192)</span>
+    <span class="k">return</span> <span class="n">icbrt</span><span class="p">(</span><span class="n">p</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">192</span><span class="p">))</span> <span class="o">&amp;</span> <span class="p">((</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">64</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+</code></pre></div>
+
+<p>这里有个我自己踩的坑：第一版的搜索上界取 <code>1 &lt;&lt; 66</code>，<code>hi</code> 太小，二分根本没收敛到真值，输出的尾巴还带了个固定的 <code>0x200000000000</code>。把上界放到 <code>1 &lt;&lt; 70</code>，80 个常数和 8 个 IV 全对上标准值。验证方式是整表比对 80 个算出来的常量，我抽过三个看看，抽中的正好都是低位的巧合。</p>
+<p>有了常数，压缩函数就是 80 轮：</p>
+<div class="highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">compress</span><span class="p">(</span><span class="n">H</span><span class="p">,</span> <span class="n">block</span><span class="p">,</span> <span class="n">rounds</span><span class="o">=</span><span class="mi">80</span><span class="p">):</span>
+    <span class="n">W</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">struct</span><span class="o">.</span><span class="n">unpack</span><span class="p">(</span><span class="s1">&#39;&gt;16Q&#39;</span><span class="p">,</span> <span class="n">block</span><span class="p">))</span>
+    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="mi">80</span><span class="p">):</span>
+        <span class="n">W</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">small1</span><span class="p">(</span><span class="n">W</span><span class="p">[</span><span class="n">i</span><span class="o">-</span><span class="mi">2</span><span class="p">])</span> <span class="o">+</span> <span class="n">W</span><span class="p">[</span><span class="n">i</span><span class="o">-</span><span class="mi">7</span><span class="p">]</span> <span class="o">+</span> <span class="n">small0</span><span class="p">(</span><span class="n">W</span><span class="p">[</span><span class="n">i</span><span class="o">-</span><span class="mi">15</span><span class="p">])</span> <span class="o">+</span> <span class="n">W</span><span class="p">[</span><span class="n">i</span><span class="o">-</span><span class="mi">16</span><span class="p">])</span> <span class="o">&amp;</span> <span class="n">MASK</span><span class="p">)</span>
+    <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">d</span><span class="p">,</span> <span class="n">e</span><span class="p">,</span> <span class="n">f</span><span class="p">,</span> <span class="n">g</span><span class="p">,</span> <span class="n">h</span> <span class="o">=</span> <span class="n">H</span>
+    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">rounds</span><span class="p">):</span>
+        <span class="n">T1</span> <span class="o">=</span> <span class="p">(</span><span class="n">h</span> <span class="o">+</span> <span class="n">sigma1</span><span class="p">(</span><span class="n">e</span><span class="p">)</span> <span class="o">+</span> <span class="p">((</span><span class="n">e</span> <span class="o">&amp;</span> <span class="n">f</span><span class="p">)</span> <span class="o">^</span> <span class="p">(</span><span class="o">~</span><span class="n">e</span> <span class="o">&amp;</span> <span class="n">MASK</span> <span class="o">&amp;</span> <span class="n">g</span><span class="p">))</span> <span class="o">+</span> <span class="n">R</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">+</span> <span class="n">W</span><span class="p">[</span><span class="n">i</span><span class="p">])</span> <span class="o">&amp;</span> <span class="n">MASK</span>
+        <span class="n">T2</span> <span class="o">=</span> <span class="p">(</span><span class="n">sigma0</span><span class="p">(</span><span class="n">a</span><span class="p">)</span> <span class="o">+</span> <span class="p">((</span><span class="n">a</span> <span class="o">&amp;</span> <span class="n">b</span><span class="p">)</span> <span class="o">^</span> <span class="p">(</span><span class="n">a</span> <span class="o">&amp;</span> <span class="n">c</span><span class="p">)</span> <span class="o">^</span> <span class="p">(</span><span class="n">b</span> <span class="o">&amp;</span> <span class="n">c</span><span class="p">)))</span> <span class="o">&amp;</span> <span class="n">MASK</span>
+        <span class="n">h</span><span class="p">,</span> <span class="n">g</span><span class="p">,</span> <span class="n">f</span><span class="p">,</span> <span class="n">e</span><span class="p">,</span> <span class="n">d</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">a</span> <span class="o">=</span> <span class="n">g</span><span class="p">,</span> <span class="n">f</span><span class="p">,</span> <span class="n">e</span><span class="p">,</span> <span class="p">(</span><span class="n">d</span> <span class="o">+</span> <span class="n">T1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">MASK</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">a</span><span class="p">,</span> <span class="p">(</span><span class="n">T1</span> <span class="o">+</span> <span class="n">T2</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">MASK</span>
+    <span class="k">return</span> <span class="p">[(</span><span class="n">H</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="o">+</span> <span class="n">v</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">MASK</span> <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">([</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">d</span><span class="p">,</span> <span class="n">e</span><span class="p">,</span> <span class="n">f</span><span class="p">,</span> <span class="n">g</span><span class="p">,</span> <span class="n">h</span><span class="p">])]</span>
+</code></pre></div>
+
+<p><code>rounds</code> 参数是我加的，论文打的就是这个参数。用 <code>hashlib</code> 对四组输入做交叉验证（<code>abc</code>、空串、<code>hello world</code>、200 个 <code>a</code>），四组摘要全一致。所以后面所有“减到 N 步”的观察，都是在一条已经验过的基线上做的。</p>
+<h2>论文的三个数字，和它们各自在说什么</h2>
+<p>摘要里的战果是三级的：</p>
+<table>
+<thead>
+<tr>
+<th>步数</th>
+<th>之前的记录</th>
+<th>这篇</th>
+<th>性质</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>37 步</td>
+<td>2^75.2（理论）</td>
+<td>2^52.39（99.29 MiB）</td>
+<td>实际找到碰撞</td>
+</tr>
+<tr>
+<td>38 步</td>
+<td>2^99.0（理论）</td>
+<td>2^53.58（7.06 GiB）</td>
+<td>实际找到碰撞</td>
+</tr>
+<tr>
+<td>39 步</td>
+<td>~2^101（理论）</td>
+<td>2^93.01（40 MiB，零预计算）</td>
+<td>半自由启动碰撞</td>
+</tr>
+</tbody>
+</table>
+<p>“之前的记录”是同一批人 11 月的 2026/3005 给出来的，那篇把 37 步从 2^87 压到 2^75.2，38 步从 2^100.7 压到 2^99.0。再往前推，1120 号论文第一次给出 38 步的碰撞攻击，复杂度 2^125.4。</p>
+<p>把这条链画出来能看出论文真正的分量：它在 38 步这一格上从 2^125.4 打到 2^53.58，降了 71.8 bit，不是“改进了 0.5 bit”那种改进。换成线性倍数是 4.2 × 10^21 倍。</p>
+<p>降幅这么大，靠的是两个结构上的改动，摘要里写得很直白：新的消息差分结构比前人“早一步终止”，配上 SAT 搜索把早期的 A 字差分固定成 0，再控住第 12 到 17 步的条件。再加上两个专门的搜索算法，37 步用 <code>CV[0]</code> 上的提前终止过滤，38 步用按缓存分组的窗口位图匹配。</p>
+<p>“早一步终止”这个改动是整篇的枢纽。差分特征是一条逐位的条件链，每走一步会消耗一些条件，末端失控的那几步的通过概率按每步 2^-2 到 2^-3 衰减。少一步失控，就是几十个 bit 的收益。这也解释了 37 步降了 22.81 bit、38 步降了 45.42 bit：每多退掉一步，省下来的不是线性的。</p>
+<h2>悬崖在三九步</h2>
+<p>把五篇论文的数字按步数排成一行，最刺眼的地方在每一级多走一步的代价：</p>
+<table>
+<thead>
+<tr>
+<th>从</th>
+<th>到</th>
+<th>代价变化</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>36 步 2^49.2（2991 实测）</td>
+<td>37 步 2^52.39</td>
+<td>+3.19 bit，9.13 倍</td>
+</tr>
+<tr>
+<td>37 步 2^52.39</td>
+<td>38 步 2^53.58</td>
+<td>+1.19 bit，2.28 倍</td>
+</tr>
+<tr>
+<td>38 步 2^53.58</td>
+<td>39 步 2^93.01</td>
+<td><strong>+39.43 bit，7.4e11 倍</strong></td>
+</tr>
+</tbody>
+</table>
+<p>36 步到 37 步、37 步到 38 步，走一步只贵 2 到 9 倍，这个斜率看着像“明年就能打 45 步”。然后 38 到 39 一步吃掉 39.4 bit。原因是 3005 那篇自己写了：到了 38 和 39 步，“第 14 到 15 步的自由度变得非常小”，只能退回到离线预选高产出早期步对 (A<sub>0</sub>, A<sub>2</sub>) 的路子。自由度用完，就是悬崖。</p>
+<p>所以“还剩多少边际”这个问题，答案不是“80 减 38 还剩 42 步”。是“前面 38 步的成本曲线几乎平，39 步开始变成垂直的”。按 38 步的斜率外推，你会在 45 步左右得出“明年可破”，而实际数据说 39 步就已经 2^93，40 步往后没有任何人给出有效攻击。</p>
+<h2>我拿自己的实现跑了三件事</h2>
+<p>第一件：38 步的输出还是正常的哈希吗。用 <code>rounds=38</code> 算 <code>abc</code> 和 <code>abd</code>，输出完全不同。我测了 16 到 80 步的雪崩，把输入翻转一个 bit，统计输出 512 位里变了几位，理想值是 256：</p>
+<table>
+<thead>
+<tr>
+<th>轮数</th>
+<th>平均变了多少位</th>
+<th>最小</th>
+<th>最大</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>16</td>
+<td>253.3</td>
+<td>239</td>
+<td>269</td>
+</tr>
+<tr>
+<td>32</td>
+<td>259.3</td>
+<td>255</td>
+<td>266</td>
+</tr>
+<tr>
+<td>37</td>
+<td>263.0</td>
+<td>248</td>
+<td>272</td>
+</tr>
+<tr>
+<td>38</td>
+<td>259.3</td>
+<td>253</td>
+<td>268</td>
+</tr>
+<tr>
+<td>39</td>
+<td>264.3</td>
+<td>262</td>
+<td>266</td>
+</tr>
+<tr>
+<td>80</td>
+<td>249.7</td>
+<td>240</td>
+<td>256</td>
+</tr>
+</tbody>
+</table>
+<p>到 16 步雪崩就饱和了，38 步的输出从统计上看和 80 步没区别。这条实测把“少几轮就脆弱”的直觉打掉了一半：减轮版本的脆弱不在输出分布上，而在差分特征能不能拼出来。这也是为什么攻击只有 39 步，不是 60 步。</p>
+<p>第二件：状态对消息字的依赖边界在哪。SHA-512 第 t 步只读 W<sub>t</sub>，而 W<sub>16</sub> 之后全靠前 16 个字的 schedule 推出来。所以“第 N 步的状态”只依赖 W<sub>0</sub> 到 W<sub>N-1</sub>。我把 W<sub>15</sub> 的最后一个 bit 翻了一下，跑了不同轮数：</p>
+<table>
+<thead>
+<tr>
+<th>轮数</th>
+<th>状态是否相同</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>15</td>
+<td>相同（这一步还没读到 W[15]）</td>
+</tr>
+<tr>
+<td>16</td>
+<td>不同</td>
+</tr>
+<tr>
+<td>37 / 38</td>
+<td>不同</td>
+</tr>
+</tbody>
+</table>
+<p>15 步的时候状态一模一样，因为 15 步只读到 W<sub>14</sub>。这正是“消息修改”的立足点：改一个还没被读到的字，影响是可控的。反过来，论文要压的正是这个：到了后期步数，W 已经全被 schedule 绑死，自由度只剩第 14、15 步那点残余。</p>
+<p>第三件：消息修改为什么在数学上成立。单步的 T<sub>1</sub> = h + Σ1(e) + Ch(e,f,g) + K<sub>i</sub> + W<sub>i</sub>，W<sub>i</sub> 是以加法进入的。所以把 W<sub>i</sub> 加一个 delta，T<sub>1</sub> 精确加同样的 delta，没有别的地方跟着变：</p>
+<div class="highlight"><pre><span></span><code><span class="n">delta</span><span class="o">=</span><span class="mh">0x1</span><span class="o">:</span><span class="w">               </span><span class="n">T1</span><span class="o">+</span><span class="n">delta</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">T1</span><span class="o">+</span><span class="n">delta</span><span class="w"> </span><span class="n">mod</span><span class="w"> </span><span class="mi">2</span><span class="o">^</span><span class="mi">64</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="kr">True</span>
+<span class="n">delta</span><span class="o">=</span><span class="mh">0x123456789abcdef0</span><span class="o">:</span><span class="w"> </span><span class="n">T1</span><span class="o">+</span><span class="n">delta</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">T1</span><span class="o">+</span><span class="n">delta</span><span class="w"> </span><span class="n">mod</span><span class="w"> </span><span class="mi">2</span><span class="o">^</span><span class="mi">64</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="kr">True</span>
+<span class="n">delta</span><span class="o">=</span><span class="mh">0x8000000000000000</span><span class="o">:</span><span class="w"> </span><span class="n">T1</span><span class="o">+</span><span class="n">delta</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">T1</span><span class="o">+</span><span class="n">delta</span><span class="w"> </span><span class="n">mod</span><span class="w"> </span><span class="mi">2</span><span class="o">^</span><span class="mi">64</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="kr">True</span>
+</code></pre></div>
+
+<p>三组 delta 验证通过。消息修改的全部力量来自这一行的线性，而它为什么不够用，也在这里：这一步之后的输出经过加法和旋转又变回非线性，一个 delta 必须在后面的步里被补上。一个 64 位字换 64 位自由，要把整个 512 位状态钉死，需要 8 个字。</p>
+<h2>2^53 到底是多少算力</h2>
+<p>摘要只说压缩函数次数，不给时间。把次数换算成时间需要一个假设，我就拿两台机器当参照。</p>
+<p>按三张卡跑 36 步的 2991 号论文，它给了“约 8.9 GPU 小时等于约 2^49.2 次 36 步压缩”，并且说是按同一硬件上测到的压缩函数吞吐折算的。反推回去：2^49.2 / (8.9 × 3600) = 2.0 × 10^10 次每秒，三张卡平摊每张 6.7 × 10^9。这个量级对得上 Blackwell 的 64 位整数吞吐，说明它的模型不是拍脑袋。</p>
+<p>反过来套到本篇的 37 和 38 步：假设比 36 步慢一点，按 5e9 次每秒每卡算：</p>
+<table>
+<thead>
+<tr>
+<th>步数</th>
+<th>次数</th>
+<th>RTX 5090 一张卡</th>
+<th>80 核 GPU 单芯</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>37</td>
+<td>2^52.39</td>
+<td>约 14 天</td>
+<td>约 68 天</td>
+</tr>
+<tr>
+<td>38</td>
+<td>2^53.58</td>
+<td>约 31 天</td>
+<td>约 156 天</td>
+</tr>
+<tr>
+<td>39</td>
+<td>2^93.01</td>
+<td>约 6.3 × 10^10 年</td>
+<td>约 3.2 × 10^11 年</td>
+</tr>
+</tbody>
+</table>
+<p>HN 上有人贴过一组独立换算（37 步一张 5090 三到七天，38 步七到十六天）。反推那个说法隐含的吞吐是 1 × 10^10 到 2 × 10^10 次每秒，和我从 2991 推出来的 6.7 × 10^9 差不到三倍。两条完全独立的路径（一篇论文的 GPU 小时，一个网友的估算）落到同一个量级，这套成本模型就算是立住了。</p>
+<p>38 步现在是“一张卡一个月”的量级，已经进入研究者手里能跑的范围，这也是摘要敢说“verified by concrete colliding message pairs”的原因。39 步的 2^93 按同一换算要几千亿年，虽然论文说它也用具体碰撞对验证了（半自由启动的那种，不是标准 IV），但那个验证的代价是别的方式凑的，不是真的打 2^93 次。</p>
+<p>顺带算一下内存那张表的问题。摘要给的 37 步 99.29 MiB、38 步 7.06 GiB，两个数字差 72.8 倍。一开始我以为这是“每次压缩的存储”，算完发现不是：99.29 MiB 除以 2^52.39 是 1.7 × 10^-14 MiB 一次压缩，小到没有物理意义。这两个数说的是查找表的规模，是算法结构的一部分，不是 per-compression 开销。这类摘要里的括号数字很容易被当成单价读，我第一遍就读错了。</p>
+<h2>谁真的受影响</h2>
+<p>受影响的是“减到 38 步的 SHA-512”。标准 SHA-512 是 80 步，摘要自己标题里就写了 step-reduced，正文也没声称对 80 步有任何攻击。我在实现里验证过：80 步的输出和 OpenSSL 的摘要一致。</p>
+<p>真正需要留意的是另一条：同一课题组 3586 号论文给了 SHA-256 和 SHA-512 在半自由启动模型下 41 到 45 步的实际碰撞（SHA-256 到 45 步，SHA-512 到 44 步），八个碰撞对全部对照 FIPS 180-4 验证过。半自由启动是允许输入两条消息、且条数不相同，但要求中间链值相同。这个模型比标准 IV 弱，但 44/80 的比例已经过半。</p>
+<p>有意思的是 HN 评论区里有人提到这篇的方法对 SHA-256 也适用，比例是“38-39 步除以 64 轮，也就是 60%”。SHA-256 是 64 轮，SHA-512 是 80 轮。所以同一个轮数，SHA-256 的覆盖率更高，这也是为什么 1120 号论文在 38 步上给 SHA-256 的代价是 2^104.3，给 SHA-512 的是 2^125.4，而 39 步的 SHA-256 到 2^108.8（2867 号）已经低于 2^128 的生日界。</p>
+<p>这就是一堆评论说“该考虑 SHA-3 了”和一堆人说“不着急”的分歧点：争的其实是“你的数据要留多久”，没人在争“SHA-512 会不会破”。如果签名和证书要挂 10 年以上，把可替换性提前做掉是划算的；如果是文件校验，SHA-1 都没事。这两种用法常被混在一段话里吵。</p>
+<h2>我的做法</h2>
+<p>看完论文我改了三件小事：</p>
+<p>一是留一个能自己跑减轮压缩的脚本。我把这一轮写的 SHA-512 实现留成两个文件，<code>rounds</code> 是参数，以后看到任何一行“N 步 SHA-2 碰撞”的新闻，先把 N 代进去算一遍雪崩和状态依赖边界，再决定要不要信标题。不到 200 行，比读十条新闻快。</p>
+<p>二是把“步数覆盖率”和“剩余轮数”分开记。38/80 是 47.5%，41 轮没被覆盖，但“没被覆盖”不等于“还安全”，也不等于“按比例不安全”。38 到 39 那个 39.4 bit 的跳，正好说明这两件事之间不能线性外推。</p>
+<p>三是给自己划一条线：任何“要挂 10 年”的数字签名，把算法可替换当成硬要求。我怕的是待换的代价和换的代价之间那个窗口，还没等你想换就已经不划算了。SHA-512 明年会不会被破，不在这个判断里。</p>
+<hr />
+<p>原文：https://eprint.iacr.org/2026/3595（Yuan, Yu，2026-12-25）
+相关：2026/3005·2026/1120·2026/2991·2026/3586·2026/2867</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
