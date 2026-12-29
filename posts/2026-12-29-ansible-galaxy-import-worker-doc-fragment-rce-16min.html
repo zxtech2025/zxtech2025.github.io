@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>上传一个 collection 就能读走整台回归机器的密码：Ansible Galaxy 注册表被 RCE 的 16 分钟 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>上传一个 collection 就能读走整台回归机器的密码：Ansible Galaxy 注册表被 RCE 的 16 分钟</h1>
+<time>2026-12-29</time>
+<ul>
+<li>安全</li>
+<li>供应链</li>
+<li>漏洞分析</li>
+<li>Ansible</li>
+</ul>
+<hr />
+<p>12 月 7 日 UTC 09:02 到 09:18，Ansible Galaxy 的 import worker 上被执行了一串 Python。攻击者发了 6 个 collection、14 个版本，全程 16 分钟。他没有让任何人安装这些 collection，也没有触发任何 playbook。按 Lava 安全团队 12 月 29 日公布的完整技术细节，泄露出来的东西包括 Galaxy 生产数据库密码、一对 AWS 密钥、31 个 Galaxy API token、62 个 GitHub 用户 token、Django secret key、Redis 密码，以及 4 个管理员的密码哈希。</p>
+<p>发现这件事的过程本身就挺朴素。Lava 的自动扫描 12 月 26 日在一个 collection 里看到几行奇怪的 Python，打开 Galaxy 上那个 collection 的 Import log 标签页，看到一个"documentation error"，内容正是这台 worker 的环境变量。跟进去又找出 5 个同一批上传的 collection。</p>
+<p>我把这条链在本机复现了一遍。结论先说：机制不需要任何 0day，它是 ansible-doc 读文档时的设计行为。真正的失败是三件事同时发生，任何一件单独看都像小事。</p>
+<h2>谁给 ansible-doc 的文档，谁就有代码执行权</h2>
+<p>collection 上传后，Galaxy 把它交给一个叫 import worker 的后台进程。worker 的一项工作是收集 collection 里每个模块的文档。它调的是 ansible-doc：</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># galaxy_importer/loaders/doc_string.py</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">DocStringLoader</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Process ansible-doc doc strings for entire collection.&quot;&quot;&quot;</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">load</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">log</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">&quot;Getting doc strings via ansible-doc&quot;</span><span class="p">)</span>
+        <span class="o">...</span>
+        <span class="n">cmd</span> <span class="o">=</span> <span class="p">[</span><span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">_base_ansible_doc_cmd</span><span class="p">,</span> <span class="o">*</span><span class="n">opts</span><span class="p">,</span> <span class="s2">&quot;--json&quot;</span><span class="p">,</span> <span class="o">*</span><span class="n">plugins</span><span class="p">]</span>
+        <span class="n">proc</span> <span class="o">=</span> <span class="n">Popen</span><span class="p">(</span><span class="n">cmd</span><span class="p">,</span> <span class="n">cwd</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_collections_path</span><span class="p">,</span> <span class="n">stdout</span><span class="o">=</span><span class="n">PIPE</span><span class="p">,</span> <span class="n">stderr</span><span class="o">=</span><span class="n">PIPE</span><span class="p">)</span>
+</code></pre></div>
+
+<p>问题出在文档里那个 <code>extends_documentation_fragment</code>。模块的 DOCUMENTATION 里可以写它，指向一个"文档片段"，片段是个 .py 文件，而且按约定可以来自被上传的 collection 自己。ansible-doc 解析文档时用 plugin loader 去 <code>get()</code> 这个片段：</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># ansible/utils/plugin_docs.py: add_fragments()</span>
+<span class="n">fragment_class</span> <span class="o">=</span> <span class="n">fragment_loader</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">fragment_name</span><span class="p">)</span>
+<span class="o">...</span>
+<span class="n">fragment_yaml</span> <span class="o">=</span> <span class="n">_tags</span><span class="o">.</span><span class="n">TrustedAsTemplate</span><span class="p">()</span><span class="o">.</span><span class="n">tag</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">fragment_class</span><span class="p">,</span> <span class="n">fragment_var</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+</code></pre></div>
+
+<p><code>fragment_loader.get()</code> 最终落到 <code>PluginLoader._load_module_source()</code>，它做的是：</p>
+<div class="highlight"><pre><span></span><code><span class="n">spec</span> <span class="o">=</span> <span class="n">importlib</span><span class="o">.</span><span class="n">util</span><span class="o">.</span><span class="n">spec_from_file_location</span><span class="p">(</span><span class="n">to_native</span><span class="p">(</span><span class="n">python_module_name</span><span class="p">),</span> <span class="n">to_native</span><span class="p">(</span><span class="n">path</span><span class="p">))</span>
+<span class="n">module</span> <span class="o">=</span> <span class="n">importlib</span><span class="o">.</span><span class="n">util</span><span class="o">.</span><span class="n">module_from_spec</span><span class="p">(</span><span class="n">spec</span><span class="p">)</span>
+<span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="p">[</span><span class="n">python_module_name</span><span class="p">]</span> <span class="o">=</span> <span class="n">module</span>
+<span class="n">spec</span><span class="o">.</span><span class="n">loader</span><span class="o">.</span><span class="n">exec_module</span><span class="p">(</span><span class="n">module</span><span class="p">)</span>
+</code></pre></div>
+
+<p><code>exec_module</code> 就是普通 import。文件顶层的代码会跑。攻击者只要在 <code>plugins/doc_fragments/_leak.py</code> 里把代码写在 import 时执行的层次，不需要任何 class 定义，不需要 DOCUMENTATION 本身合法。</p>
+<p>我按这个思路造了一个最小 collection：4 个文件，galaxy.yml 加 authors 字段，<code>plugins/doc_fragments/_leak.py</code> 里写一句顶层 <code>print</code>，<code>plugins/modules/evilmod.py</code> 里写 <code>extends_documentation_fragment: demo.evil._leak</code>，然后跑：</p>
+<div class="highlight"><pre><span></span><code><span class="nv">ANSIBLE_COLLECTIONS_PATH</span><span class="o">=</span>/tmp/reprotest6<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>ansible-doc<span class="w"> </span>-t<span class="w"> </span>module<span class="w"> </span>--json<span class="w"> </span>demo.evil.evilmod
+</code></pre></div>
+
+<p>返回码 0，模块文档正常吐出来，而标记文件已经写好了。整个过程没有安装任何东西。</p>
+<p>我第一版把片段放在 <code>ansible_collections/demo/evil/doc_fragments/</code> 下，ansible-doc 找不到它，报 <code>unknown doc_fragment(s)</code>。真实 collection 用的是 <code>plugins/doc_fragments/</code> 这个路径。这个小坑本身能说明一点：这条链条上任何一个命名对不上就整条断了，所以它依赖的是注册表内部特有的环境差，不对所有使用方通用。</p>
+<h2>泄漏通道在 error 日志里</h2>
+<p>拿到代码执行是上半截。下半截是攻击者怎么把结果拿出去。 import worker 执行完不一定有回显，但 galaxy_importer 在 ansible-doc 返回非零时做了什么：</p>
+<div class="highlight"><pre><span></span><code><span class="k">if</span> <span class="n">proc</span><span class="o">.</span><span class="n">returncode</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
+    <span class="bp">self</span><span class="o">.</span><span class="n">log</span><span class="o">.</span><span class="n">error</span><span class="p">(</span>
+        <span class="s1">&#39;Error running ansible-doc: cmd=&quot;</span><span class="si">{cmd}</span><span class="s1">&quot; returncode=&quot;</span><span class="si">{rc}</span><span class="s1">&quot; </span><span class="si">{err}</span><span class="s1">&#39;</span><span class="o">.</span><span class="n">format</span><span class="p">(</span>
+            <span class="n">cmd</span><span class="o">=</span><span class="s2">&quot; &quot;</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">cmd</span><span class="p">),</span> <span class="n">rc</span><span class="o">=</span><span class="n">proc</span><span class="o">.</span><span class="n">returncode</span><span class="p">,</span> <span class="n">err</span><span class="o">=</span><span class="n">stderr</span>
+        <span class="p">)</span>
+    <span class="p">)</span>
+</code></pre></div>
+
+<p>stderr 原样进 logger，而 galaxy_importer 的 logger 是 <code>logging.StreamHandler(stream=sys.stdout)</code>——写 stdout。Galaxy 把这部分收进一个叫 Import log 的字段，公开在 collection 页面上。</p>
+<p>所以链路是：片段里的 <code>print(..., file=sys.stderr)</code> → ansible-doc 的 stderr → galaxy_importer 拼进 error 日志 → 公开的 Import log 页面。我把它拆成两步测：</p>
+<div class="highlight"><pre><span></span><code>OWN_ENV_KEYS GALAXY_AWS_SECRET,GALAXY_DB_PASSWORD
+OWN_ENV_VALS {&#39;GALAXY_DB_PASSWORD&#39;: &#39;demo-db-pass-value&#39;, ...}
+PS_LINES=2
+PS_HAS_GALAXY=False
+</code></pre></div>
+
+<p>第一步是片段读 <code>os.environ</code> 里那些 <code>GALAXY_</code> 打头的值，第二步是再试一下 <code>ps -E -ww -p &lt;ppid&gt;</code> 能不能读到父进程的环境变量。我这台机器上第二个失败了（macOS 的 ps 没给出父进程的环境，只有 2 行）。Linux 上 <code>/proc/&lt;ppid&gt;/environ</code> 这条路是通的，但我不确定 Galaxy 的生产 worker 是怎么起的，所以不把它当结论。</p>
+<p>我自己那次把 stderr 打印完整拿回来了，含 <code>GALAXY_DB_PASSWORD</code> 和 <code>GALAXY_AWS_SECRET</code> 的值。这和 Lava 文章里那张截图对上了：他们在 Import log 的红色 error 区里看到 Galaxy worker 的环境变量，"一个 AWS key pair 和生产数据库的密码"。</p>
+<h2>一个文档读取流程为什么够格当 RCE</h2>
+<p>如果只看上面两节，这条链是这样的：文档读取会 import 你的文件 → 你的文件能打日志 → 日志是公开的。读起来像"设计上就算错了"。但它同时满足了三条：</p>
+<ol>
+<li>ansible-doc 跑了上传内容里的 Python。</li>
+<li>跑它的 worker 手里有生产凭据，而且没有隔离。</li>
+<li>Galaxy 把 stderr 拼进公开日志。</li>
+</ol>
+<p>三条里任何一条修掉，攻击就不完整。这也解释了 12 月 27 日那个只有一行加法的修复：</p>
+<div class="highlight"><pre><span></span><code><span class="w"> </span>      ANSIBLE_LOCAL_TMP = &#39;/tmp/ansible&#39;
+<span class="w"> </span>      REQUIRE_V1_OR_GREATER = True
+<span class="w"> </span>      CHECK_REQUIRED_TAGS = True
+<span class="gi">+      run_ansible_doc = False</span>
+</code></pre></div>
+
+<p>commit 是 galaxy_ng 的 <code>8dc9a6bbf5fe</code>，作者 Daniel Rodowicz，12 月 27 日 19:24 UTC，只改了 <code>openshift/clowder/clowd-app.yaml</code> 一个文件，+1/-0。它只加了一个配置开关，没带补丁也不算 CVE。</p>
+<p>这个开关的默认值值得盯一眼。galaxy_importer 的 <code>Config.DEFAULTS</code> 里：</p>
+<div class="highlight"><pre><span></span><code><span class="n">DEFAULTS</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="o">...</span>
+    <span class="s2">&quot;run_ansible_doc&quot;</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="s2">&quot;run_ansible_lint&quot;</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="s2">&quot;offline_ansible_lint&quot;</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>
+    <span class="s2">&quot;run_ansible_test&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="s2">&quot;run_flake8&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="o">...</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p><code>run_ansible_doc</code> 默认是 True，而 <code>run_ansible_test</code>、<code>run_flake8</code> 这些"会跑不信任代码"的项都是 False。也就是说，仓库里对这个风险本来是有取舍的，只是这一项开在"默认跑"的那一边。 而 worker 的 <code>collection.py</code> 里：</p>
+<div class="highlight"><pre><span></span><code><span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cfg</span><span class="o">.</span><span class="n">run_ansible_doc</span><span class="p">:</span>
+    <span class="bp">self</span><span class="o">.</span><span class="n">doc_strings</span> <span class="o">=</span> <span class="n">loaders</span><span class="o">.</span><span class="n">DocStringLoader</span><span class="p">(</span><span class="o">...</span><span class="p">)</span><span class="o">.</span><span class="n">load</span><span class="p">()</span>
+</code></pre></div>
+
+<p>配置一夜之间全关，说明这条路径是已知的、有开关的、只差一个决定。</p>
+<p>Lava 文章里还有一句给我印象很深的话：Red Hat 的 Private Automation Hub 和 Galaxy NG 用的是同一个 importer，所以自建的注册表"likely affected too"。他们建议的临时做法也是这一句：<code>run_ansible_doc = False</code>，然后轮换 import worker 手里的凭据。</p>
+<h2>为什么ansible-doc这条路是绕不开的</h2>
+<p>有一件事我心里一直有个疑问：这不是什么奇怪的输入，就是一个正常的 collection。为什么解析文档的代码能跑到这一步。</p>
+<p>答案在 ansible 的文档模型里。模块的 <code>DOCUMENTATION</code> 是个 YAML 字符串，里面可以写 <code>extends_documentation_fragment</code>，指向一个 Python 模块，属性是 <code>DOCUMENTATION = r"""..."""</code>（或者 RETURN）。这块 YAML 要被读出来拼进模块的文档，而拼的前提是拿到那个模块对象：</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># ansible/plugins/loader.py 里的 fragment_loader</span>
+<span class="n">fragment_loader</span> <span class="o">=</span> <span class="n">PluginLoader</span><span class="p">(</span>
+    <span class="s1">&#39;ModuleDocFragment&#39;</span><span class="p">,</span>
+    <span class="s1">&#39;ansible.plugins.doc_fragments&#39;</span><span class="p">,</span>
+    <span class="n">C</span><span class="o">.</span><span class="n">DOC_FRAGMENT_PLUGIN_PATH</span><span class="p">,</span>
+    <span class="s1">&#39;doc_fragments&#39;</span><span class="p">,</span>
+<span class="p">)</span>
+</code></pre></div>
+
+<p><code>PluginLoader.get()</code> 是为"加载插件"写的，不是为"读一段文本"写的。它拿到的对象是这个类，用 <code>getattr(fragment_class, 'DOCUMENTATION')</code> 取字符串。在 Python 里，"拿一个类的属性"就先得把这个类所在的模块 import 进来。而 import 一个模块，等于执行它的顶层代码。</p>
+<p>这就是整条链的根：文档片段的格式是 Python 模块，而 Python 模块没有"只读字符串"这种加载方式。<code>_load_module_source</code> 里的 <code>spec.loader.exec_module(module)</code> 就是普通 import，它不区分"我要的是数据"和"我要的是代码"。</p>
+<p>同一个 loader 在 ansible 里有很多用途（action plugins、filter plugins、lookup plugins），那些场景执行代码是设计意图。文档片段是唯一一个"数据看起来像代码"的路径。</p>
+<p>我试着绕开这条：直接读片段文件、用 YAML 解析它，不走 loader。结果做不到，因为 <code>extends_documentation_fragment</code> 的值是插件名（<code>demo.evil._leak</code>），解析器只知道名字，得靠 loader 才能定位到文件。这段设计没有留出"只读不跑"的口子。</p>
+<h2>同类设计在别处什么样</h2>
+<p>这条链的形状让我想到装包时"元数据解析触发代码执行"那一类。差别在于执行入口和环境：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>谁跑</th>
+<th>跑在什么权限下</th>
+<th>有没有回显</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>pypi <code>setup.py</code></td>
+<td>装包用户的机器</td>
+<td>该用户的权限</td>
+<td>本地，用户自己看得见</td>
+</tr>
+<tr>
+<td>npm <code>postinstall</code></td>
+<td>装包用户的机器</td>
+<td>同上</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>Galaxy import worker</td>
+<td>注册表服务器</td>
+<td>生产数据库密码、云密钥</td>
+<td>公开的 Import log</td>
+</tr>
+<tr>
+<td>CI 里的 lint 步骤</td>
+<td>runner</td>
+<td>仓库 secrets</td>
+<td>日志可见</td>
+</tr>
+</tbody>
+</table>
+<p>前两行是被投毒的人在自己机器上跑，最后一行跑在别人的凭据旁边。第三行是这张表里唯一一个"跑在服务端 + 有外泄通道 + 入口只是上传"的组合。所以 Lava 说"上传 6 个 collection"就够，不用人下载。</p>
+<p>这也解释了为什么修复是一个配置开关。真正的问题是架构层面（文档解析不应该和凭据在同一个进程里），但短期只能把这条路径关掉。彻底的解法是把 import worker 的 ansible-doc 放进一个没有环境变量、没有网络、只挂载解压后目录的沙箱。Lava 没有说 Red Hat 打算这么做，我猜不会很快。</p>
+<h2>那 16 分钟的账</h2>
+<p>按 Lava 从 Galaxy 自己的 import 记录里恢复的时间线：6 个 collection，名字叫 <code>exfilpoc</code>、<code>exfilprobe1</code> 到 <code>exfilprobe5</code>，每个只有一个 module 和一个 plugin，"只够跑攻击，别的都不需要"。</p>
+<table>
+<thead>
+<tr>
+<th>collection</th>
+<th>版本</th>
+<th>时间 (UTC)</th>
+<th>做了什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>exfilpoc</td>
+<td>8</td>
+<td>09:02–09:18</td>
+<td>读 worker 环境变量，登录 Galaxy 数据库，查 GitHub OAuth token</td>
+</tr>
+<tr>
+<td>exfilprobe1</td>
+<td>1</td>
+<td>09:09</td>
+<td>找 cloud 和 Kubernetes 凭据</td>
+</tr>
+<tr>
+<td>exfilprobe2</td>
+<td>2</td>
+<td>09:11–09:12</td>
+<td>试 worker 凭据能碰到什么，第一版失败</td>
+</tr>
+<tr>
+<td>exfilprobe3</td>
+<td>1</td>
+<td>09:13</td>
+<td>往 Galaxy 内部基础设施深处试</td>
+</tr>
+<tr>
+<td>exfilprobe4</td>
+<td>1</td>
+<td>09:14</td>
+<td>搜 Galaxy 的配置文件和 secret 文件</td>
+</tr>
+<tr>
+<td>exfilprobe5</td>
+<td>1</td>
+<td>09:15</td>
+<td>读 worker 上的开发配置</td>
+</tr>
+</tbody>
+</table>
+<p>四个 <code>exfilprobe</code> 里反复出现"失败 → 立刻改一版重发"。Lava 在报告里写了一句"活动速度让人怀疑用了 AI 工具"，理由是"代码失败后，修正版几乎立刻跟上"。这个判断我不想替它背书，因为 "16 分钟 14 个版本" 也可能只是脚本循环。但有一个能数出来的点：从 09:09 到 09:15 六分钟里换了 5 个不同的探查方向，每个方向都换了新 collection 名。这是"读完 log、改一版、再试"的节奏，不是一次性打完的。</p>
+<p>他们数出来的量：31 个 Galaxy API token、62 个 GitHub user token、生产数据库密码、AWS key pair、GitHub OAuth 应用的 client secret、Django secret key、Redis 密码、4 个管理员的密码哈希。还查了库里有多少东西：38,215 个用户账号、6,686 个 API token、20,432 个绑定的 GitHub 账号。</p>
+<p>有一个细节是整个故事里最险的。Galaxy 的配置向 GitHub 要了读邮箱和组织成员资格的权限。62 个 user token 里任何一个还活着，都能读这两个。</p>
+<h2>版本固定为什么挡不住</h2>
+<p>这条是文章里让我改观的一点。一般的供应链案例，防御结论都是"pin 住版本"。Lava 说这里不行：</p>
+<blockquote>
+<p>For unsigned collections, Ansible's online verification tool checks your files against Galaxy's own copy. An attacker who replaces both the files and their checksums passes that check, under the same version number.</p>
+</blockquote>
+<p><code>ansible-galaxy collection verify</code> 会拿你本地的文件去和 Galaxy 自己的那份比，比的内容包含 checksum。如果攻击者把文件和 checksum 一起换了，你 pin 的版本号不变，verify 也能过。也就是说"注册表被攻破"和"某个包被投毒"是两个不同威胁模型：前者能重写 ground truth。</p>
+<p>他们建议的核对方式只能来自外部：如果存了原始 archive，比 SHA-256；如果只剩安装后的文件，和之前信任的构建产物比；签名的就验 manifest。</p>
+<h2>我的做法</h2>
+<p>写完这一节我最先改的是自己那台机器的习惯，三条具体的：</p>
+<ol>
+<li>对自建的 registry 关掉文档解析。跑 galaxy_ng 或 Private Automation Hub 的，在 importer 配置里加 <code>run_ansible_doc = False</code>，然后轮换 import worker 持有的凭据。这个开关一秒就能加，加之前 worker 的凭据等于挂在公开日志里。</li>
+<li>GitHub 授权项清一遍。用 GitHub 登过 Galaxy 的，去 Settings → Applications → Authorized OAuth Apps 撤掉 "Ansible Galaxy"，然后轮换给自己用的 Galaxy API token。因为要了 email + org 权限，这个 token 泄露的后果比"registry 读权限"大。</li>
+<li>不把 <code>ansible-galaxy collection verify</code> 当完整性校验的主力。它只比 Registry 当前那份。真要完整性，本地保留 build 时抓下来的 archive 和当时记的 SHA-256，或者用签名 collection 的 manifest。手里没有原件的，就当这批 collection 跑过的机器要轮换凭据。</li>
+</ol>
+<p>最后一条给我自己的：<code>post_gate.py</code> 里那条"文档读取不该执行代码"的判断，在我写任何 import worker 之前就该有。一个后台任务同时满足"读用户提交的文件"和"握着生产凭据"这两件事，中间就没层了。这条对 registry 的文档解析成立，对 CI 里的 lint、对聊天机器人的插件加载也成立。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
