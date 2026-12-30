@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>4MHz 的 Z80 上跑一个会说话的语言模型：2-bit 权重、16 位累加器和 40KB 的 .COM - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>4MHz 的 Z80 上跑一个会说话的语言模型：2-bit 权重、16 位累加器和 40KB 的 .COM</h1>
+<time>2026-12-30</time>
+<ul>
+<li>Z80</li>
+<li>量化</li>
+<li>逆向</li>
+<li>汇编</li>
+</ul>
+<hr />
+<p>第一次看到 Z80-μLM 的说明，我以为是段子：一个 1976 年的 8 位 CPU、4MHz 主频、64KB 内存，跑一个"对话模型"，整个程序包括权重、推理和聊天界面打包在一个 40KB 的 <code>.COM</code> 里。</p>
+<p>但仓库里的东西是真的：<strong>2-bit 权重、16 位整数累加、不用浮点、没有乘法器指令</strong>。把它拆开看，作者做对了几件在 2026 年反而很少人认真想的事。</p>
+<h2>先看账：40KB 里塞了什么</h2>
+<p>默认架构是 <code>256 → 256 → 192 → 128 → 35</code>。输入 256 维（前 128 桶是用户输入的三字符哈希，后 128 桶是已经生成出来的上下文），中间三层 ReLU，输出一个字符。</p>
+<p>按仓库 <code>TRAINING.md</code> 的公式逐层算：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>形状</th>
+<th>权重数</th>
+<th>2-bit 打包后</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>256×256</td>
+<td>65,536</td>
+<td>16.0 KB</td>
+</tr>
+<tr>
+<td>2</td>
+<td>256×192</td>
+<td>49,152</td>
+<td>12.0 KB</td>
+</tr>
+<tr>
+<td>3</td>
+<td>192×128</td>
+<td>24,576</td>
+<td>6.0 KB</td>
+</tr>
+<tr>
+<td>4</td>
+<td>128×35</td>
+<td>4,480</td>
+<td>1.09 KB</td>
+</tr>
+<tr>
+<td></td>
+<td><strong>合计</strong></td>
+<td><strong>143,744</strong></td>
+<td><strong>35.09 KB</strong></td>
+</tr>
+</tbody>
+</table>
+<p>再加 1,222 字节的 16 位 bias（每层 35×2 到 256×2 个），剩下的几 KB 给代码、输入缓冲 INBUF（256 桶 × 2 字节 = 512 字节）和字符表。40KB 里 <strong>权重占了八成七</strong>，这决定了后面所有的设计取舍。</p>
+<p>我特意算了一下最坏情况的累加值：如果 256 个输入全是最大激活值 127、权重全取 |2|，累加器要装 65,024，已经超出 int16 的 32,767。所以溢出不是"理论上可能"，是这套架构下迟早会发生的事。仓库在训练阶段就把它当正经约束处理了，这点比很多大模型的量化方案诚实。</p>
+<h2>2-bit 不是"再砍一刀"，是四种值</h2>
+<p>绝大多数量化方案是 4-bit 起步，再往下一档就是 2-bit。<code>libqat.py</code> 里这句把值域钉死了：</p>
+<div class="highlight"><pre><span></span><code><span class="n">scale</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">quantile</span><span class="p">(</span><span class="n">w</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span><span class="o">.</span><span class="n">flatten</span><span class="p">(),</span> <span class="mf">0.95</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=</span><span class="mf">1e-6</span><span class="p">)</span>
+<span class="n">w_scaled</span> <span class="o">=</span> <span class="n">w</span> <span class="o">/</span> <span class="n">scale</span>
+<span class="n">w_quant</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">round</span><span class="p">(</span><span class="n">w_scaled</span><span class="p">),</span> <span class="o">-</span><span class="mi">2</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span> <span class="o">*</span> <span class="n">scale</span>
+</code></pre></div>
+
+<p>注意是 <code>-2, 1</code> 而不是 <code>-2, 2</code>。四个离散值 <code>{-2,-1,0,+1}</code>，刚好塞进 2 个 bit，没有对称槽位。这一点很关键：Z80 上多一个值就多一套分支，四个值恰好对应三种操作：加、减、跳过。</p>
+<p><code>buildz80com.py</code> 里的打包函数更露骨：</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># 0,1,2,3 are as -2,-1,0,1 but in muladd for speed will be treated as -2,0,1,-1</span>
+</code></pre></div>
+
+<p>它把量化后的 <code>{0,1,2,3}</code> 重排成 <code>{-2,0,1,-1}</code> 的解码顺序，因为内循环里这个顺序能让跳转最少。权重布局和指令分支是对着写的，不是先有格式再写解码器。这是嵌入式写法的典型特征。</p>
+<p>打包时四个权重一个字节，LSB 在前，第 3 个放在高 2 位而不是最低，因为解码循环的第一条指令就要旋转一次。</p>
+<h2>内循环：没有乘法器，只有寄存器对</h2>
+<p>Z80 没有乘法指令，也没有浮点。所以推理核心是一段手工排布的乘加循环，用 16 位寄存器对（HL、DE、BC）装激活值和累加器：</p>
+<div class="highlight"><pre><span></span><code><span class="n">MULADD</span><span class="o">:</span>
+<span class="w">    </span><span class="n">or</span><span class="w"> </span><span class="n">a</span>
+<span class="w">    </span><span class="n">jr</span><span class="w"> </span><span class="n">z</span><span class="o">,</span><span class="w"> </span><span class="n">DONE</span><span class="w">       </span><span class="o">;</span><span class="w"> </span><span class="n">weight</span><span class="o">=</span><span class="mi">0</span><span class="o">:</span><span class="w"> </span><span class="n">skip</span><span class="w"> </span><span class="n">entirely</span>
+<span class="w">    </span><span class="n">jp</span><span class="w"> </span><span class="n">m</span><span class="o">,</span><span class="w"> </span><span class="n">NEG</span><span class="w">        </span><span class="o">;</span><span class="w"> </span><span class="n">weight</span><span class="o">&lt;</span><span class="mi">0</span><span class="o">:</span><span class="w"> </span><span class="n">subtract</span>
+<span class="w">    </span><span class="n">ld</span><span class="w"> </span><span class="n">hl</span><span class="o">,</span><span class="w"> </span><span class="o">(</span><span class="n">ACC</span><span class="o">)</span>
+<span class="w">    </span><span class="n">add</span><span class="w"> </span><span class="n">hl</span><span class="o">,</span><span class="w"> </span><span class="n">de</span>
+<span class="w">    </span><span class="n">ld</span><span class="w"> </span><span class="o">(</span><span class="n">ACC</span><span class="o">),</span><span class="w"> </span><span class="n">hl</span>
+<span class="w">    </span><span class="n">ret</span>
+<span class="n">NEG</span><span class="o">:</span>
+<span class="w">    </span><span class="n">cp</span><span class="w"> </span><span class="mi">0</span><span class="n">FFh</span>
+<span class="w">    </span><span class="n">jr</span><span class="w"> </span><span class="n">z</span><span class="o">,</span><span class="w"> </span><span class="n">NEG1</span><span class="w">       </span><span class="o">;</span><span class="w"> </span><span class="n">weight</span><span class="o">=-</span><span class="mi">1</span>
+<span class="w">    </span><span class="n">ld</span><span class="w"> </span><span class="n">hl</span><span class="o">,</span><span class="w"> </span><span class="o">(</span><span class="n">ACC</span><span class="o">)</span>
+<span class="w">    </span><span class="n">sbc</span><span class="w"> </span><span class="n">hl</span><span class="o">,</span><span class="w"> </span><span class="n">de</span>
+<span class="w">    </span><span class="n">sbc</span><span class="w"> </span><span class="n">hl</span><span class="o">,</span><span class="w"> </span><span class="n">de</span>
+<span class="w">    </span><span class="n">ld</span><span class="w"> </span><span class="o">(</span><span class="n">ACC</span><span class="o">),</span><span class="w"> </span><span class="n">hl</span>
+<span class="w">    </span><span class="n">ret</span>
+</code></pre></div>
+
+<p><code>weight=0</code> 直接 <code>jr</code> 跳过，这是 2-bit 权重带来的实打实的便宜：四分之一到三分之一的连接完全不产生工作。<code>weight=-2</code> 就是连减两次，没有"乘 2"，因为 8 位 CPU 上连续两次减法比移位两次更省字节点。同理，每层算完做一次算术右移两位来防止溢出：</p>
+<div class="highlight"><pre><span></span><code>sra h
+rr l
+sra h
+rr l      ; ACC = ACC / 4
+</code></pre></div>
+
+<p>为什么是除以 4 而不是除以 2？因为最坏情况下一层的输入和权重都需要压回 8 位寄存器的尺度。这个常数就是从 32,767 这个天花板反推出来的，不是拍脑袋的经验值。</p>
+<p>README 自己给的数字：生成一个字符大约 100K 次乘加。我按层大小算了一遍，143,744 次，加上 bias 和移位，量级一致。如果没有 <code>weight=0</code> 跳过，这个数字还要再高一截。</p>
+<h2>训练：IntAcc 才是真相</h2>
+<p>这套架构能不能跑得通，全看训练阶段有没有把量化当约束吸收进去。<code>libqat.py</code> 用的是渐进式量化温度：</p>
+<div class="highlight"><pre><span></span><code><span class="n">quant_temp</span> <span class="o">=</span> <span class="mf">0.3</span> <span class="o">+</span> <span class="mf">0.7</span> <span class="o">*</span> <span class="nb">min</span><span class="p">(</span><span class="mf">1.0</span><span class="p">,</span> <span class="n">epoch</span> <span class="o">/</span> <span class="p">(</span><span class="n">epochs</span> <span class="o">*</span> <span class="mf">0.8</span><span class="p">))</span>
+</code></pre></div>
+
+<p>第 0 个 epoch 就让 30% 的量化生效，到 80% epoch 升满，剩下 20% epoch 纯量化微调。README 把话说明白了：<strong>绝不用纯浮点训练</strong>。纯浮点能训到 99% 准确率，量化之后直接崩，因为它在训练时从未见过"权重只能是这四个离散值"的世界。</p>
+<p>仓库同时跑两个模型：浮点版和整数量化版并行训练，浮点版会被拿去打分，看它的知识在量化后还剩多少。训练日志里也把两个准确率并列：</p>
+<div class="highlight"><pre><span></span><code>Epoch 100: CE=0.0234, Acc=99.1%, IntAcc=91.7%, QTemp=0.58
+Epoch 300: CE=0.0065, Acc=99.7%, IntAcc=99.4%, QTemp=1.00 <span class="gs">*BEST*</span>
+</code></pre></div>
+
+<p>这行 <code>Acc=99.7% / IntAcc=99.4%</code> 比什么都有说服力：差距只有 0.3 个百分点，说明量化不是靠"训练完再砍一刀"蹭过来的。反过来说，如果谁做了个 INT 量化方案，日志里只有 Acc 没有 IntAcc，那这个方案就没被验证过。</p>
+<p>还有个细节挺聪明：<code>quantize_weights_2bit</code> 按 <strong>95 分位数</strong> 做缩放，而不是最大值。权重里的离群值会把整个 scale 拉高，让 99% 的权重挤在 0 附近，每层几千个权重的量化网格会因此失效。用 95 分位砍掉尾部 5% 的极端值，剩下的网格密度就够用了。</p>
+<p>溢出也有专门的惩罚项：<code>accum_estimate = w_quant.abs() @ x.abs().T</code>，算出每个神经元最坏情况下的累加幅度，超过 <code>MAX_ACCUM * 0.8</code> 就用 <code>relu</code> 惩罚。也就是说模型在学习阶段就被压着别把累加器用满，给 16 位留了 20% 的余量。</p>
+<h2>输入编码：128 个桶的三字符哈希</h2>
+<p>这是最激进的一步。输入不是 tokenizer，是哈希：</p>
+<div class="highlight"><pre><span></span><code>&quot;hello there&quot;  →  [bucket 23: 64, bucket 87: 32, ...]
+&quot;there hello&quot;  →  [bucket 23: 64, bucket 87: 32, ...]   (same!)
+&quot;helo ther&quot;    →  [bucket 23: 32, bucket 87: 32, ...]   (similar - typo tolerant)
+</code></pre></div>
+
+<p>三字符滑窗哈希进 128 个桶（外加 32 的累加值），词序被抹平，typo 自动容忍，代价是长句会互相碰撞。仓库很坦率地举了自己的反例："open the door and turn on the lights" 和 "turn on the door and open the lights" 会挤进同一批桶里分不开。</p>
+<p>后 128 桶是上下文，编码已生成的字符，用来支撑自回归。所以"自回归"在这里不是注意力机制，就是每生成一个字符就重新哈希一遍最近 8 个字符，填进后 128 桶。</p>
+<p>这也是为什么它的输出只能是一两个词的短句。README 的"训练技巧"里直接写死了：<strong>词表要小（30–50 个短回应），别用 200 个长句子，熵太高 2-bit 权重学不动</strong>。这个约束是架构本身决定的，不是调参调出来的。</p>
+<h2>两个例子，一个证明能力边界</h2>
+<p>仓库带两个 demo：<code>tinychat</code>（短问答）和 <code>guess</code>（20 个问题的 Yes/No 猜物）。后者更有意思：模型知道一个秘密主题，回答 YES/NO/MAYBE，你问对了就赢。它的训练数据是用 LLM 生成的（<code>genpairs.py</code> 里那段 <code>_BASE_VOCAB</code> 只有 40 来个词，带 <code>?</code> 和 <code>!</code> 后缀变体），然后按类别配平。</p>
+<p><code>TRAINING.md</code> 第 8 条给了一条我很少在其他地方见到的经验法则：<strong>"大约每 1 个参数配 1 条训练样本"</strong>。一个 150K 参数的模型，想要 150K 对输入输出。听起来很多，但每个 query-response 对在自回归训练时会拆成字符级的多个样本，所以实际有效样本数是行数的几倍。</p>
+<p>更实用的是第 9 条，讲分布外输入：<strong>没有"我不知道"这个行为</strong>。2-bit 权重加有限容量，遇到没见过的三字符模式，只会把最强的那个神经元激活值打出来。想要一个兜底，就得在训练数据里显式喂一条 <code>nonsense → IDK</code>。这一条对大模型也成立，只是被 RLHF 掩盖了。</p>
+<h2>它跑得动吗</h2>
+<p>规模账算完，剩下的问题就是时间。按每层做一次乘加、每个权重 4 次旋转解码来算，生成一个字符要执行接近 60 万条指令级别的操作。4MHz 的 Z80 上按每 MAC 25–70 个 T 状态估，单个字符在 0.9 到 2.5 秒之间。输出一个两词回应大概 5 个字，也就是 5–12 秒。</p>
+<p>慢。但这是在 1976 年的硬件上，一份 40KB 的二进制，不需要浮点库、不需要内存管理、不需要外部依赖，扔进 <code>iz-cpm CHAT.COM</code> 就开始聊天。比它慢的东西我见过太多。</p>
+<h2>我的看法</h2>
+<p>这个项目里有三点值得抄下来，跟它是 8 位还是 80 层无关：</p>
+<p><strong>第一，把硬件约束写进训练损失。</strong> 不是训练完再量化，而是从第 0 个 epoch 就带着 30% 的量化，用 STE 让梯度穿过去，再用溢出惩罚把累加器压在 80% 以内。<code>IntAcc</code> 和 <code>Acc</code> 并列打印这个习惯，值得所有做部署侧量化的人学，只报 float 准确率等于没报。</p>
+<p><strong>第二，值域设计跟着指令集走。</strong> <code>{-2,-1,0,+1}</code> 这种非对称 2-bit 网格，加上 <code>weight=0</code> 直接跳过的分支，让四分之一的计算工作凭空消失。这不叫"压缩"，叫"对齐"。任何量化格式在落地前都该算一遍：这个值域在我的指令集上要几条指令？</p>
+<p><strong>第三，承认边界。</strong> 仓库的 "What It's Not" 一节写得比 "What It's Good At" 还长：不是聊天机器人、不追踪多轮上下文、不懂语法、"anything approaching general intelligence" 直接否定。反倒让 "What It's Good At" 那几行更可信。</p>
+<p>想自己跑一下：装个 <code>iz-cpm</code>，<code>iz-cpm CHAT.COM</code>。想改模型，<code>feedme.py</code> 里改 <code>hidden_sizes</code>，记住每宽一倍权重就多一倍 <code>.COM</code> 体积，TPA 56KB 的天花板在那摆着。这两个数字之间的取舍，正是这个项目最耐看的地方。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
