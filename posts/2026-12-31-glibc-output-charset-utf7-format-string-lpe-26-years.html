@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>26 年的 glibc 漏洞：一句德语报错怎么变成 root - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>26 年的 glibc 漏洞：一句德语报错怎么变成 root</h1>
+<time>2026-12-31</time>
+<ul>
+<li>安全</li>
+<li>glibc</li>
+<li>漏洞分析</li>
+<li>Linux</li>
+</ul>
+<hr />
+<p><code>su -Z</code> 是每个 Linux 用户都见过的东西：参数写错了，它回你一句 <code>su: invalid option -- 'Z'</code>。这条报错会走 <code>gettext</code>，会按你的 <code>OUTPUT_CHARSET</code> 转码，然后把转码结果当 printf 的格式字符串用。三件事串起来，就是 CVE-2026-136270：一个从 glibc 2.2 存在到 2.44 的本地提权，不用密码。</p>
+<p>Wakefield 的研究者在 Debian 12 上一晚上打出了 root shell，用的是 <code>su</code> 自己印的那句错误。没有内存泄漏，没有 ASLR 绕过，也没有竞争条件。崩了就再跑一次：Debian 12 上大约二分之一的概率，Ubuntu 上低一点，几秒钟能撞一次。</p>
+<h2>一句话复现</h2>
+<p>先把语言设成德语，报错会带非 ASCII 字符 <code>ü</code>，此时 <code>OUTPUT_CHARSET</code> 才有转码的必要。</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span>su<span class="w"> </span>-Z
+su:<span class="w"> </span>invalid<span class="w"> </span>option<span class="w"> </span>--<span class="w"> </span><span class="s1">&#39;Z&#39;</span>
+
+$<span class="w"> </span><span class="nv">LANGUAGE</span><span class="o">=</span>de<span class="w"> </span>su<span class="w"> </span>-Z
+su:<span class="w"> </span>Ungültige<span class="w"> </span>Option<span class="w"> </span>--<span class="w"> </span>Z
+
+$<span class="w"> </span><span class="nv">OUTPUT_CHARSET</span><span class="o">=</span>UTF-7<span class="w"> </span><span class="nv">LANGUAGE</span><span class="o">=</span>de<span class="w"> </span>su<span class="w"> </span>-Z
++ACU-s:<span class="w"> </span>Ung+APw-ltige<span class="w"> </span>Option<span class="w"> </span>--<span class="w"> </span>+ACU-c
++AA56.02657.02658...
+</code></pre></div>
+
+<p>前两行都正常。第三行开始不对劲：<code>+AA</code> 是 <code>U+0000</code> 在 UTF-7 里的写法，而那些数字是被转码器连同字符串一起喂进来的东西，本来应该在 <code>+AA</code> 之前就停下。</p>
+<p>于是 <code>getopt</code> 干的这件事就变成了：把 <code>su</code> 的报错消息当 <code>fprintf</code> 的第二个参数，也就是<strong>格式字符串</strong>，传了进去。此时那条消息里已经是攻击者控制的内容。</p>
+<h2>转码器为什么吐不出终止符</h2>
+<p><code>gettext</code> 查找译文后，会把结果从译文编码转到终端编码。这条路径上字符串结尾是一个 <code>\0</code>。正常情况转码器遇到输入结束就不管了，但 <code>gettext</code> 调的是<strong>带长度</strong>的转换接口，它不会告诉转码器"这是最后一个字节"。</p>
+<p>UTF-7 的规则里，非 ASCII 字符要写成 <code>+</code> 加一小段 Base64 再加 <code>-</code>。<code>ü</code> 是 <code>U+00FC</code>，写成 <code>+APw-</code>。这一块有明确结尾，没问题。</p>
+<p><code>\0</code> 不是。它的 16 位全零，Base64 切成 6 位一组：<code>000000</code> <code>000000</code> <code>0000</code>，前两组各是一个 <code>A</code>，剩下 4 位不足一组。转码器不会丢掉这 4 位，它<strong>留在缓冲里等下一批输入</strong>，因为下一个字节可能接着用这几个位。可 <code>gettext</code> 不再有下一个字节了。</p>
+<p>完整的编码应该是 <code>+AAA-</code>（16 位补成 18 位再收尾）。实际落在缓冲里的是 <code>+AA</code>，既没补齐也没闭合。这两个 A 是<strong>可打印的</strong>，printf 遇到它们不会停。</p>
+<p>验证一下算术：<code>U+0000</code> 的 16 个零位，<code>000000</code>→<code>A</code>，<code>000000</code>→<code>A</code>，剩 4 位。多来的那次编码本该以 <code>-</code> 收尾，被 <code>gettext</code> 的调用方式省掉了。</p>
+<h2>为什么转码后的内容能变成格式字符串</h2>
+<p>这是 2020 年两次"看起来很合理"的改动碰出来的。</p>
+<p>第一笔在 7 月（<code>91927b7c</code>，glibc 2.32）：Arjun Shankar 重写了字符集名的解析器。旧解析器直接在输入串上操作，新解析器<strong>在堆上做了一份临时拷贝</strong>。</p>
+<p>第二笔在 9 月（<code>7d4ec75e</code>，glibc 2.33）：让 <code>gettext</code> 改用这个新解析器处理 <code>OUTPUT_CHARSET</code>。动机很朴素，有用户希望能写 <code>UTF-8//TRANSLIT</code> 这种带选项的字符集名。</p>
+<p>两笔都不涉及译文越界。但它们改变了内存布局：解析器用完临时拷贝就 <code>free()</code>，随后 <code>gettext</code> 转换好的译文<strong>正好落在那块刚释放的堆上</strong>。攻击者提供的字符集名（也就是 <code>OUTPUT_CHARSET</code> 的值）就贴在这块内存旁边，于是 <code>+AA</code> 之后紧跟着的"垃圾"其实是攻击者自己写进去的字节。</p>
+<p>这也解释了为什么 2020 年以前不复现，为什么 CentOS 7 和 Amazon Linux 2 打不出来（glibc 太老，缺这两笔改动）。一个 1999 年的疏漏，等了 21 年才被 2020 年的两次重构接上，再花 6 年被人看见。</p>
+<h2>提权该怎么走</h2>
+<p><code>fprintf</code> 拿到攻击者控制的格式字符串，能做的事是标准的：<code>%n</code> 把"到目前为止写出的字节数"写进一个指针。指针从参数列表里取，而 <code>su</code> 调用 <code>fprintf</code> 时后面确实跟着别的实参，那些就是可用的落点。</p>
+<p>不需要精确地址的先验，因为失败的尝试只是把 <code>su</code> 打崩，进程退出，换个参数重来。这也是研究方给的"tries until root"那些数字的含义：不是需要逐步 heap grooming，是抽奖。</p>
+<table>
+<thead>
+<tr>
+<th>系统</th>
+<th>用来打的程序</th>
+<th>中一次的概率</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Debian 12</td>
+<td><code>su</code></td>
+<td>约 1/2</td>
+</tr>
+<tr>
+<td>Debian 11</td>
+<td><code>chfn</code></td>
+<td>约 1/9</td>
+</tr>
+<tr>
+<td>Debian 13（非 C locale）</td>
+<td><code>su</code></td>
+<td>约 1/13</td>
+</tr>
+<tr>
+<td>Ubuntu 20.04 桌面</td>
+<td><code>chfn</code></td>
+<td>约 1/5</td>
+</tr>
+<tr>
+<td>Ubuntu 22.04 桌面</td>
+<td><code>sudo</code></td>
+<td>约 1/2</td>
+</tr>
+<tr>
+<td>Ubuntu 24.04 / 26.04</td>
+<td><code>su</code></td>
+<td>1/170 到 1/260</td>
+</tr>
+<tr>
+<td>Amazon Linux 2023</td>
+<td><code>su</code>、<code>umount</code></td>
+<td>容器里 1/2，真实 VM 上 1/150 到 1/500</td>
+</tr>
+<tr>
+<td>RHEL 8（英文安装）</td>
+<td><code>su</code></td>
+<td>约 1/2</td>
+</tr>
+<tr>
+<td>RHEL 9（英文安装）</td>
+<td><code>umount</code></td>
+<td>容器里 1/2，真实 VM 约 1/1500</td>
+</tr>
+<tr>
+<td>Fedora 45 Workstation</td>
+<td><code>su</code>、<code>passwd</code></td>
+<td>约 1/25</td>
+</tr>
+<tr>
+<td>Arch</td>
+<td><code>su</code>、<code>passwd</code></td>
+<td>约 1/35</td>
+</tr>
+<tr>
+<td>openSUSE Leap 15.6（装 <code>glibc-lang</code>）</td>
+<td><code>su</code></td>
+<td>约 1/20</td>
+</tr>
+</tbody>
+</table>
+<p>概率差这么多，是被打程序的堆布局决定的，不是漏洞本身时灵时不灵。最慢的一行是 RHEL 9 真实虚拟机，平均半小时一次。最快的 Ubuntu，几十毫秒一次，1/250 也是几秒的事。</p>
+<p>RHEL 系的 <code>su</code>/<code>umount</code> 自带译文（在签名的 util-linux 包里），不依赖 glibc 自己的翻译文件，所以英文安装也能打。</p>
+<h2>攻击前提，以及半个被忽略的坑</h2>
+<p>CVE 描述里写得很清楚：攻击者要能<strong>影响环境变量</strong>，并且<strong>能执行 setuid 程序</strong>。这两条在"多用户共享机器"的场景里天然成立，本地用户本来就是能跑 <code>su</code> 的。CVSS 3.1 给的是 <code>AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H</code>，7.8。</p>
+<p>真正的门槛是<strong>系统里装了至少一种语言的翻译文件</strong>。桌面安装默认有。很多服务器也有。但：</p>
+<ul>
+<li>Ubuntu server 和云镜像：除非有人手动装了 language pack，否则不受影响</li>
+<li>Alpine 等 musl 系统：不受影响</li>
+<li>多数容器镜像：翻译被裁掉了</li>
+</ul>
+<p>最后一条有个值得记的例外：官方 <code>postgres</code> 和 <code>postgis</code> 镜像<strong>带翻译</strong>。研究方在自己的实验室里确认了：容器里那个数据库用户，或者任何能通过 SQL 跑 <code>COPY ... TO PROGRAM</code> 的人，能拿到容器内 root。</p>
+<p>这也是个提醒：判断"容器里是不是无害"不能只看"容器默认裁剪"这个概括，要看具体那个镜像带了什么。</p>
+<h2>补丁：改的不是转码器，是入口</h2>
+<p>glibc 在 12 月 8 日发布修复（<code>360590d3</code>，进 2.45，并回移到 2.34 到 2.44 各分支；advisory 编号 GLIBC-SA-2026-0033）。研究方 11 月 11 日提交报告和补丁，只改两处：</p>
+<div class="highlight"><pre><span></span><code><span class="gd">--- a/sysdeps/generic/unsecvars.h</span>
+<span class="w"> </span>  &quot;NIS_PATH\0&quot;
+<span class="w"> </span>  &quot;NLSPATH\0&quot;
+<span class="gi">+  &quot;OUTPUT_CHARSET\0&quot;</span>
+<span class="w"> </span>  &quot;RESOLV_HOST_CONF\0&quot;
+
+<span class="gd">--- a/intl/dcigettext.c</span>
+<span class="gd">-  const char *value = getenv (&quot;OUTPUT_CHARSET&quot;);</span>
+<span class="gi">+  const char *value = __libc_secure_getenv (&quot;OUTPUT_CHARSET&quot;);</span>
+</code></pre></div>
+
+<p>第一处把 <code>OUTPUT_CHARSET</code> 加进 <code>UNSECURE_ENVVARS</code>：setuid 程序启动时，loader 会按这个列表把危险变量从环境里摘掉。这个列表是 2000 年 9 月建的，26 年来从 33 个名字长到 35 个，一直没把它收进去。当前 HEAD 的 <code>unsecvars.h</code> 里能看到它已经排在 <code>NIS_PATH</code> 和 <code>NLSPATH</code> 之间了。</p>
+<p>第二处挡的是"启动之后又自己设一遍"的情况：<code>gettext</code> 改成用 <code>__libc_secure_getenv</code>，在 AT_SECURE 进程里直接返回 NULL。注释里把理由写全了：<code>OUTPUT_CHARSET</code> 会给每一条译文选 iconv 目标编码，<strong>包括那些被当作 printf 格式串的译文</strong>；转成非 ASCII 兼容的编码（ISO-2022-*、EBCDIC、UTF-7）可能凭空转出原文里没有的 <code>%</code>，或者让结果没有终止符。</p>
+<p>补丁<strong>没有动 UTF-7 转码器</strong>。研究方在报告里也写了这个选择：最早就该在这一层堵，setuid 程序根本不该接受来自调用者的 <code>OUTPUT_CHARSET</code>，转码器的边界行为留待单独处理。</p>
+<h2>这个洞在家族里的位置</h2>
+<p>环境变量进 setuid 程序这条路，前面已经翻过好几次车：</p>
+<ul>
+<li>2023 年 10 月，Qualys 的 Looney Tunables 是 <code>GLIBC_TUNABLES</code> 从环境变量走进 setuid 程序</li>
+<li>2024 年 4 月，Charles Fol 在 ISO-2022-CN-EXT 转码器里找到溢出，利用链上提到了 <code>pkexec</code>，研究方当时也在看它</li>
+<li>2026 年 10 月，glibc 刚发过一个 advisory，讲 <code>LANGUAGE</code> 里的路径元素（就是那份 1998 年的检查）</li>
+</ul>
+<p>有意思的是 2024 年 HN 上有过一次讨论：有人问 setuid 程序能不能被打，一个 glibc 维护者回了句"没有 locale 会用那个编码"，但那恰恰不是理由，<code>OUTPUT_CHARSET</code> 的存在意义就是<strong>让你覆盖 locale 的选择</strong>。这一点在 2026 年 2 月 oss-security 关于 <code>telnetd</code> 往 <code>login</code> 传环境的讨论里也被提到了，Justin Swartz 已经把 <code>LANGUAGE</code>、<code>OUTPUT_CHARSET</code>、<code>iconv</code> 三者的关系连起来了。区别在于那次讨论的例子里 <code>AT_SECURE</code> 是 0，而真实 setuid 场景里它是 1。</p>
+<h2>我的做法</h2>
+<p>两点能立即做的。</p>
+<p>第一，检查有没有打上补丁，别只看发行版版本号：</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span><span class="nb">command</span><span class="w"> </span>-v<span class="w"> </span>glibc-version<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>glibc-version<span class="w">   </span><span class="c1"># 或</span>
+$<span class="w"> </span>ldd<span class="w"> </span>--version<span class="w"> </span><span class="p">|</span><span class="w"> </span>head<span class="w"> </span>-1
+$<span class="w"> </span>apt<span class="w"> </span>changelog<span class="w"> </span>libc6<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-i<span class="w"> </span>OUTPUT_CHARSET
+$<span class="w"> </span>rpm<span class="w"> </span>-q<span class="w"> </span>--changelog<span class="w"> </span>glibc<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-i<span class="w"> </span>OUTPUT_CHARSET
+</code></pre></div>
+
+<p>更直接的判据是看 <code>OUTPUT_CHARSET</code> 还在不在 loader 的清理列表里，这个可以直接验，不依赖 changelog：</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span>getconf<span class="w"> </span>GNU_LIBC_VERSION
+<span class="c1"># 然后检查本地 unsecvars 是否已含该名字（源码判定）：</span>
+$<span class="w"> </span>strings<span class="w"> </span>/lib/x86_64-linux-gnu/libc.so.6<span class="w"> </span><span class="p">|</span><span class="w"> </span>grep<span class="w"> </span>-c<span class="w"> </span>OUTPUT_CHARSET
+</code></pre></div>
+
+<p><code>strings</code> 有命中只说明有这个变量名，不代表已加进列表，但它至少能让你在 grep 到 0 时立刻确定这台机器还是老代码。要精确，就看发行版的 changelog 或直接看源码 <code>sysdeps/generic/unsecvars.h</code>。</p>
+<p>第二，检查哪些机器上"翻译文件存在"这个前提成立：</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span>ls<span class="w"> </span>/usr/share/locale/*/LC_MESSAGES/libc.mo<span class="w"> </span><span class="m">2</span>&gt;/dev/null<span class="w"> </span><span class="p">|</span><span class="w"> </span>head
+$<span class="w"> </span>du<span class="w"> </span>-sh<span class="w"> </span>/usr/share/locale
+</code></pre></div>
+
+<p>没装语言包的主机（以及大多数容器镜像）在这个洞上只是暂时安全，不是安全。只要有人 <code>apt install locales-all</code> 或者别的包顺手带了翻译，前提就补上了。所以不要把它当成"我的服务器没装所以不用修"，补丁照打，两边都记。</p>
+<p>最后一层是那个 postgres 容器的例外：如果你的数据库镜像来自官方 postgres/postgis，<code>COPY ... TO PROGRAM</code> 属主能打容器内 root。生产库里本来就不该让普通用户有这个权限，但这类"容器内 root"在挂载宿主机卷时就不是容器内的事了。查一下谁在用：</p>
+<div class="highlight"><pre><span></span><code>$<span class="w"> </span>psql<span class="w"> </span>-c<span class="w"> </span><span class="s2">&quot;SELECT rolname, rolsuper, rolcreaterole FROM pg_roles;&quot;</span>
+</code></pre></div>
+
+<p>这个洞最值钱的地方不在攻击链。它是 1999 年一行没加进清理表的变量，被 2020 年一次"让 <code>UTF-8//TRANSLIT</code> 能工作"的重构接上了线，然后在 2026 年才被看见。翻旧 commit 时会发现每一笔都说得通，说通的正是一层层叠起来之后谁都看不见它。</p>
+<h2>⚠️ 网络安全免责声明</h2>
+<p>本文内容仅供技术研究与安全学习之用。文中描述的漏洞分析、攻击链拆解和代码示例均基于公开披露的安全研究，旨在帮助开发者理解攻击原理、提升安全意识和防御能力。</p>
+<p>请勿将本文所述技术用于任何未经授权的安全测试、渗透攻击或非法用途。任何因滥用本文信息而造成的法律后果，由使用者自行承担，与本文作者无关。</p>
+<p>如发现系统安全漏洞，请通过合法渠道向相关厂商或平台报告，共同维护网络安全生态。</p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
