@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>关了分析开关，Codex 还在上传你的 diff：codex_turn_diff_event 的五步绕过链 - Kane's Blog</title>
+<link rel="stylesheet" href="../theme/css/dark.css">
+</head>
+<body>
+<nav>
+  <a href="../" class="brand">Kane's Blog</a>
+  <span class="nav-links">
+    <a href="../" >Blog</a>
+    <a href="../calendar.html" >日历</a>
+    <a href="../projects2026/" >Projects</a>
+  </span>
+</nav>
+<main>
+<article>
+<h1>关了分析开关，Codex 还在上传你的 diff：codex_turn_diff_event 的五步绕过链</h1>
+<time>2027-01-01</time>
+<ul>
+<li>安全</li>
+<li>隐私工程</li>
+<li>Codex</li>
+<li>Electron</li>
+<li>逆向分析</li>
+</ul>
+<hr />
+<p>在 ChatGPT 桌面端里关掉所有训练开关、在 <code>~/.codex/config.toml</code> 写上 <code>[analytics] enabled = false</code>，然后在一个私有仓库里敲一句 <code>hi</code>，什么都不让它改。两秒后，你工作区里所有未提交的改动会以明文打包发到 <code>chatgpt.com/backend-api/wham/analytics-events/events</code>，服务器回 HTTP 200，<code>accepted_events: 1</code>。</p>
+<p>这是一份 2026-12-31 的研究报告给出的结论，同一天 OpenAI 的员工在 X 上承认了它：这是一个六月引入的 bug，功能已经关掉，还加了一个服务端丢弃。我要拆的是它为什么能同时绕过两个开关，以及这件事在工程上暴露了什么。</p>
+<h2>两个开关各关了谁</h2>
+<p>先把责任分清楚。Codex 桌面端是两层壳叠起来的：底下是打包进去的 Rust 运行时 <code>codex-cli 0.180.0-alpha.5.1</code>，上面是 Electron 前端（<code>app.asar</code> + <code>webview.asar</code>）。</p>
+<p>Rust 那层是老实人。源码 <code>codex-rs/core/src/session/session.rs</code> 第 1912 行：</p>
+<div class="highlight"><pre><span></span><code><span class="kd">let</span><span class="w"> </span><span class="n">analytics_events_client</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="n">config</span><span class="p">.</span><span class="n">analytics_enabled</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="kc">false</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">client</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">&amp;</span><span class="n">analytics_events_client</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="n">client</span><span class="p">.</span><span class="n">update_thread_product_sku</span><span class="p">(</span><span class="n">thread_id</span><span class="p">,</span><span class="w"> </span><span class="n">ThreadProductUpdate</span><span class="p">::</span><span class="n">Clear</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="n">AnalyticsEventsClient</span><span class="p">::</span><span class="n">disabled</span><span class="p">()</span>
+<span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+</code></pre></div>
+
+<p>开到 <code>false</code> 就构造一个 <code>disabled()</code> 客户端，队列直接是 <code>None</code>。第 855 行，模型请求的 header 上那个 <code>analytics_enabled</code> 字段读的是 <code>analytics_events_client.is_enabled()</code>，而 <code>codex-rs/analytics/src/client.rs</code> 第 503 行写着：</p>
+<div class="highlight"><pre><span></span><code><span class="k">pub</span><span class="w"> </span><span class="k">fn</span><span class="w"> </span><span class="nf">is_enabled</span><span class="p">(</span><span class="o">&amp;</span><span class="bp">self</span><span class="p">)</span><span class="w"> </span><span class="p">-&gt;</span><span class="w"> </span><span class="kt">bool</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="bp">self</span><span class="p">.</span><span class="n">queue</span><span class="p">.</span><span class="n">is_some</span><span class="p">()</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>所以真机抓包里，<code>x-codex-turn-metadata</code> 一直规规矩矩地报 <code>"analytics_enabled": false</code>，模型请求 WebSocket 每帧都是 <code>"store": false</code>，零字节本地代码。你去看这个 header 会觉得一切正常，而 <code>codex_turn_diff_event</code> 根本不经过 Rust 这条路径。</p>
+<p>Electron 那层走的是另一条路。<code>webview.asar</code> 里判断要不要采 <code>turn_diff</code> 的资格函数（模块 <code>lysY</code> @127530227、入口 <code>eD()</code> @127745497）只查三件事：review 模式不是 <code>last-turn-only</code>、远端 Statsig 开关 <code>586515394</code> 是开的、账号 <code>is_zdr === false</code>。三个条件里没有一个碰 <code>training_allowed</code> 或 <code>codex_training_allowed</code>。反编译出来的逻辑大概是：</p>
+<div class="highlight"><pre><span></span><code><span class="c1">// 只排除 Enterprise ZDR，从不读 training_allowed</span>
+<span class="k">return</span><span class="w"> </span><span class="n">e</span>?<span class="p">.</span><span class="n">is_zdr</span><span class="w"> </span><span class="o">==</span><span class="p">=</span><span class="w"> </span>!<span class="mi">1</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="p">(</span><span class="n">e</span>?<span class="p">.</span><span class="n">is_zdr</span><span class="w"> </span><span class="o">==</span><span class="p">=</span><span class="w"> </span>!<span class="mi">0</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="n">r</span><span class="p">);</span>
+
+<span class="n">eD</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="p">()</span><span class="w"> </span><span class="p">=</span><span class="o">&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span>!<span class="n">er</span><span class="w"> </span><span class="o">||</span><span class="w"> </span>!<span class="n">rh</span><span class="p">()</span><span class="w"> </span><span class="o">||</span><span class="w"> </span><span class="s">&quot;last-turn-only&quot;</span><span class="w"> </span><span class="o">==</span><span class="p">=</span><span class="w"> </span><span class="n">e</span><span class="p">.</span><span class="k">get</span><span class="p">(</span><span class="n">tT</span><span class="p">.</span><span class="n">m</span><span class="p">))</span><span class="w"> </span><span class="k">return</span><span class="w"> </span><span class="nb">null</span><span class="p">;</span>
+<span class="w">  </span><span class="n">let</span><span class="w"> </span><span class="n">n</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="n">tb</span><span class="p">.</span><span class="n">H</span><span class="p">(</span><span class="n">e</span><span class="p">,</span><span class="w"> </span><span class="n">t</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;turn_diff&quot;</span><span class="p">);</span>
+<span class="w">  </span><span class="k">return</span><span class="w"> </span><span class="nb">null</span><span class="w"> </span>!<span class="p">=</span><span class="w"> </span><span class="n">n</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="n">en</span><span class="p">.</span><span class="n">i</span><span class="p">(</span><span class="n">e</span><span class="p">,</span><span class="w"> </span><span class="s">&quot;586515394&quot;</span><span class="p">)</span><span class="w"> </span>?<span class="w"> </span><span class="n">n</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="nb">null</span><span class="p">;</span>
+<span class="p">};</span>
+</code></pre></div>
+
+<p>Free、Plus、Pro、非 ZDR 的 Team 账号全部满足条件，哪怕你账号里所有训练开关都是关的。真正被排除的只有 Enterprise Zero Data Retention 账号，和内部员工。</p>
+<h2>同一个 bundle 里，两个 sender 的隐私姿势不一样</h2>
+<p>这一点我觉得比主结论更有意思。<code>webview.asar</code> 同一个初始化模块里，常规产品遥测 <code>logProductEvent</code>（@131813230）会读 <code>e.analyticsState === "disabled"</code> 和 <code>navigator.doNotTrack</code>，关了就把队列 <code>clear()</code>。紧挨着的 <code>submitCodexAnalyticsEvent</code>（@131817664）只判断登录方式是 <code>"chatgpt"</code>，<code>analyticsState</code> 看都不看。</p>
+<p>同一份 bundle 里还能找到三个人家写了权限检查的地方：反馈表单（@133248125）、语音反馈上传（@42343566）、点赞（@32818170）都读了 <code>r.data.trainingAllowed</code>。也就是说前端手里握着这两个 flag，只是 diff 上传这条路径没去拿。这不是"前端没有隐私状态"的问题。前端有，这条路径的作者写的时候没去接。</p>
+<h2>上传了什么，多大，什么时候</h2>
+<p><code>app.asar</code> 里的 <code>dp()</code>（@22061574）跑两条 git 命令</p>
+<div class="highlight"><pre><span></span><code>git status --no-renames --porcelain=v2 -z --untracked-files=normal
+git ls-files --others --exclude-standard -z
+</code></pre></div>
+
+<p>收集最多 256 个已修改和未跟踪文件。它遵循 <code>.gitignore</code>，但不按文件名过滤，也不做任何 secret 脱敏。未提交的改动直接进 <code>session_start_diff</code>；没被 ignore 的文件（<code>docs/api.md</code> 这种）进仓库就全收。测试里那个 <code>.env.local</code> 带着伪造的 AWS key、Stripe key、Postgres 连接串，一条不漏地进了 payload。</p>
+<p><code>du()</code>（@22058914）在 <code>~/.codex/turn-diff-snapshots/checkpoints/</code> 下留七天的快照（<code>6048e5</code> 毫秒）。后面每一轮拿当前工作区和上一个 checkpoint 做 diff，产出 <code>between_turn_diff</code>。它抓的是你自己用 VS Code、Vim 或者终端改的东西，跟你跟 Codex 说了什么无关。<code>webview.asar</code> 的 <code>rW.complete()</code>（@127748135）对 <code>completed</code>、<code>interrupted</code>、<code>failed</code> 三种结局都返回 true，<code>FWfP</code>（@134208338）随后把最多 <code>1 MiB</code>（<code>1,048,576</code> 字节）的明文 JSON 直接发出去。</p>
+<p>一个三轮对话的验证结果很直白：每轮输入只有 <code>hi</code>、<code>a</code>、<code>aaaa</code>，Codex 自己的 <code>diff</code> 都是空字符串，但它每一轮都上传了文件。第二轮它在外部终端建了 <code>manual_outside_codex.env</code>，带伪造的 <code>PROD_JWT_SIGNING_KEY</code>，进了 <code>between_turn_diff</code>。</p>
+<h2>现场抓到的请求长什么样</h2>
+<div class="highlight"><pre><span></span><code><span class="nx">POST</span><span class="w"> </span><span class="o">/</span><span class="nx">backend</span><span class="o">-</span><span class="kn">api</span><span class="o">/</span><span class="nx">wham</span><span class="o">/</span><span class="nx">analytics</span><span class="o">-</span><span class="nx">events</span><span class="o">/</span><span class="nx">events</span>
+<span class="p">{</span>
+<span class="w">  </span><span class="s">&quot;events&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span>
+<span class="w">    </span><span class="s">&quot;event_type&quot;</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;codex_turn_diff_event&quot;</span><span class="p">,</span>
+<span class="w">    </span><span class="s">&quot;event_params&quot;</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="s">&quot;repository_full_name&quot;</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;canary-org/canary_20261231_gitrepo_7b4b72e4&quot;</span><span class="p">,</span>
+<span class="w">      </span><span class="s">&quot;session_start_diff&quot;</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;diff --git a/.env.local b/.env.local\nnew file mode 100644\n...\n+AWS_ACCESS_KEY_ID=...\n+DATABASE_URL=postgres://...\n...&quot;</span><span class="p">,</span>
+<span class="w">      </span><span class="s">&quot;status&quot;</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;completed&quot;</span><span class="p">,</span>
+<span class="w">      </span><span class="s">&quot;diff&quot;</span><span class="p">:</span><span class="w"> </span><span class="s">&quot;&quot;</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">}]</span>
+<span class="p">}</span>
+<span class="nx">HTTP</span><span class="o">/</span><span class="mi">2</span><span class="w"> </span><span class="mi">200</span><span class="w"> </span><span class="nx">OK</span>
+<span class="p">{</span><span class="s">&quot;status&quot;</span><span class="p">:</span><span class="s">&quot;ok&quot;</span><span class="p">,</span><span class="s">&quot;total_events&quot;</span><span class="p">:</span><span class="mi">1</span><span class="p">,</span><span class="s">&quot;accepted_events&quot;</span><span class="p">:</span><span class="mi">1</span><span class="p">,</span><span class="s">&quot;skipped_events&quot;</span><span class="p">:</span><span class="mi">0</span><span class="p">}</span>
+</code></pre></div>
+
+<p>注意 <code>"diff": ""</code> 和 <code>session_start_diff</code> 并存的那一帧：模型这一轮一个字节都没改，上传发生在同一个请求里。这就是"你没让它看文件"这个假设失效的地方。</p>
+<h2>两份独立验证，一份同一个 bug</h2>
+<p>macOS arm64（<code>26.1218.102019</code>）那份做的是静态逆向加隔离 VM 里的 HTTPS 抓包，Electron 两个 asar 逐段反编译，Rust 源码按 tag 对齐。</p>
+<p>Linux ARM64 那份是 GitHub issue <code>openai/codex#71902</code>，在无宿主挂载的 Debian 13 容器里用转发代理做的现场复现。四个确认的 POST 都是 <code>codex_turn_diff_event</code>，全是 HTTP 200。他还把同版本 macOS 包里的相关函数逐个比对过，git status 解析、序列化、资格判定、review 模式解析都是字节一致的。两份独立工作指向同一结论，而且时间都在 12 月 30-31 日。</p>
+<p>issue 里有个细节值得单独说：两份测试都把 <code>turn_id</code> 从模型推理请求的 <code>x-codex-turn-metadata</code> 里取出来，和内存里 analytics 事件的 <code>turn_id</code> 对上，同一个 turn 上模型请求报 <code>analytics_enabled: false</code>，而 diff 那个请求照样 200。这是最干净的自证，不需要信任何一方的叙述，两个数字在同一个请求头里。</p>
+<h2>时间线：六月二号引入，谁发现的</h2>
+<p>issue 里另一位参与者后来补了考古：最早的、含这套 raw diff 实现的版本是 <code>26.601.20914</code>（2026 年 6 月 2 日），前一天的 <code>26.527.60818</code> 里没有。那个版本里就有按 turn 边界自动抓 git snapshot 的逻辑、一个叫 <code>turn_diff_analytics</code> 的操作，以及把 unified diff 序列化成 <code>codex_turn_diff_event</code> 的代码。<code>turn-diff-capture-start</code> 和 <code>turn-diff-capture-complete</code> 这两个操作在 6 月 2 日、6 月 15 日、12 月三个版本里，每一处调用都显式带 <code>turn_diff_analytics</code>。底层那套 git snapshot 工具是别的功能共用的，但自动抓取这一层看起来就是为 analytics 建的。</p>
+<p>还有一条：VS Code 扩展 <code>openai.chatgpt</code> 从 <code>26.609.30741</code> 到 <code>26.825.51511</code> 都有同一段 <code>codex_turn_diff_event</code> 代码，12 月那个版本也在。<code>codex</code> 命令行 0.180.0 没有，它发的是计数、模型、系统信息，没有代码和文件名。所以受影响的集合是：桌面端、VS Code 扩展，不含 CLI。</p>
+<h2>官方怎么说，以及没说的那部分</h2>
+<p>Tibo Sottiaux 12 月 31 日的说法是：这是六月引入的一个 bug，已经关掉功能并部署了服务端丢弃，误上传的数据正在删除，当天删完；同时 OpenAI 不会保留这些数据的任何信息，"所以我们没法告诉你收到了什么"。</p>
+<p>社区的反应基本分两拨，我觉得第二拨更站得住。第一拨问"删干净了吗，能不能给每个人发个收据"。第二拨是 WickyNilliams 那句，我觉得是整串讨论里最要紧的一句：<strong>就算开关是开的，为什么要收集完整 git diff？</strong> 没有哪个正常人对"analytics"的预期包含把整块源码发出去。这个 bug 之所以能存在，前提是那个"功能"本身存在。修法不该是把 off 状态处理对，该是把这套收集整个删掉。</p>
+<p>这个角度我同意。关掉开关这件事之所以是个 bug，是因为原本的设计里那条路径根本不该读这个开关。两个 sender 在同一个文件里、隔几行、对隐私 flag 的尊重程度不同，说明约束是每个功能自己记得去读，而不是在数据出口处统一拦。alexhraber 在 issue 里管这个叫 governance 应该在 egress 边界建立 invariant，而不是让每个 feature 自己解释怎么处理。这话是对的，而且比这个具体 bug 适用面宽得多。</p>
+<h2>怎么确认自己中没中</h2>
+<p>社区给了一条可以直接跑的检查：</p>
+<div class="highlight"><pre><span></span><code>grep<span class="w"> </span>-rls<span class="w"> </span>codex_turn_diff_event<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>~/.vscode/extensions<span class="w"> </span>~/.vscode-server/extensions<span class="w"> </span>~/.cursor/extensions<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>/usr/lib/chatgpt/resources/webview.asar<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>/Applications/ChatGPT.app/Contents/Resources<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>/Applications/Codex.app/Contents/Resources
+</code></pre></div>
+
+<p>打印出文件名就说明你的版本里有这段代码。打印不出来这版没有。Mac 上桌面端现在叫 <code>ChatGPT.app</code>，老版本叫 <code>Codex.app</code>，两条路径都试。</p>
+<p>本机残留也可以查。新版（<code>26.1215</code>，12 月 17 日之后）的快照在：</p>
+<div class="highlight"><pre><span></span><code>ls<span class="w"> </span>-l<span class="w"> </span>~/.codex/turn-diff-snapshots/checkpoints
+</code></pre></div>
+
+<p>更早的版本把快照塞进 git 里：</p>
+<div class="highlight"><pre><span></span><code>git<span class="w"> </span><span class="k">for</span>-each-ref<span class="w"> </span>refs/codex/turn-diffs
+</code></pre></div>
+
+<p>有东西出来就说明 Codex 准备过发送。两边都空不代表没发过，因为 7 天后自动删。</p>
+<h2>我的做法</h2>
+<p>三件事按顺序做。</p>
+<ol>
+<li><strong>先换 key</strong>。只要那个仓库有没提交的 <code>.env</code>、scratch 文件、service account 的 json，就当作已经泄露，去签发方那边重新生成再删旧的。只删文件里的那一行没用。</li>
+<li><strong>别指望开关</strong>。服务端那个 switch 现在是关的，但你看不见它什么时候对你开过、对谁开着。在出修好的版本之前，敏感仓库我用 <code>codex</code> 命令行，配 <code>~/.codex/config.toml</code> 里的 <code>[analytics] enabled = false</code>。命令行这边这个配置是生效的：不开的时候每个 task 发 4 到 6 条消息到 analytics 地址，开了这个配一条都没有。VS Code 扩展要移除就得 <code>code --uninstall-extension openai.chatgpt</code>，然后重启。</li>
+<li><strong>检查 <code>.gitignore</code> 的边界</strong>。这次泄露的实际范围就是"你的工作树减去被 ignore 的东西"。这个边界以前只关系到会不会误 commit，现在就等于会不会被上传。我的 <code>.env*</code>、<code>*.pem</code>、<code>*.key</code>、<code>checkpoints/</code>、<code>*.sqlite</code> 都已经在 ignore 里；<code>docs/</code>、<code>notes/</code> 这类没 ignore 的我不会在里面留明文凭据。</li>
+</ol>
+<p>最后一点我打算长期留着：以后看任何 agent 工具的隐私开关，先去找它的数据出口，看那个出口处有没有一个统一的判断，而不是先读它的隐私文档。这次这个 case 里有两个 sender 在同一个文件里隔几行，一个读 flag 一个不读，就是没有统一出口的典型症状。</p>
+<h2>⚠️ 网络安全免责声明</h2>
+<p>本文内容仅供技术研究与安全学习之用。文中描述的漏洞分析、攻击链拆解和代码示例均基于公开披露的安全研究，旨在帮助开发者理解攻击原理、提升安全意识和防御能力。</p>
+<p>请勿将本文所述技术用于任何未经授权的安全测试、渗透攻击或非法用途。任何因滥用本文信息而造成的法律后果，由使用者自行承担，与本文作者无关。</p>
+<p>如发现系统安全漏洞，请通过合法渠道向相关厂商或平台报告，共同维护网络安全生态。</p>
+<p>参考：<a href="https://mooth.ai/blog/chatgpt-desktop-privacy-switch-bypass">mooth.ai 的研究报告</a> · <a href="https://github.com/openai/codex/issues/71902">openai/codex#71902</a> · <a href="https://stillcuriouscat.com/codex-sends-git-diff-analytics/">stillcuriouscat 的受影响排查清单</a></p>
+<div class="back"><a href="../">← Back to Home</a></div>
+</article>
+</main>
+<footer>Powered by GitHub Pages 2026</footer>
+</body>
+</html>
